@@ -18,7 +18,7 @@ def _unavailable(row):
 
 
 def pairs(network, idx):
-    # The same T01/T02 ... T17/T18 pairs as GB300-Test. No discovery traffic.
+    # Pair adjacent trays from T01/T02 through T17/T18 without network discovery.
     if not network:
         return {}
     if len(network) > 6:
