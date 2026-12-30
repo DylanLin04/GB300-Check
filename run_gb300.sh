@@ -7,9 +7,10 @@ if (( $# == 0 )); then
   if [[ ! -t 0 ]]; then run_module --help; fi
   cat <<'MENU'
 NVIDIA GB300 NVL72 整柜检查
+现场只登录第一台计算托盘（T01）。
 
-  准备电脑    1. 制作离线包和校验文件           --prepare
-  现场主控    2. 核对程序和本地配置             --deploy
+  联网电脑    1. 制作离线包和校验文件           --prepare
+  现场 T01    2. 核对程序和本地配置             --deploy
               3. 读取机柜管理快照，生成报告     --start
               4. 校验并打包最近一次检查的结果   --finish
 
