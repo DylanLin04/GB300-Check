@@ -27,6 +27,7 @@ class TestTiny(unittest.TestCase):
         stack.enter_context(patch.object(tiny.signal, "signal"))
         self.cuda = Mock(spec=list(tiny.DRIVER) + list(tiny.MATRIX))
         self.nccl = Mock(spec=list(tiny.NCCL))
+        self.real_load = tiny._load
         self.load = stack.enter_context(patch.object(tiny, "_load", side_effect=lambda name, specs:
             self.cuda if name == "libcuda.so.1" else self.nccl))
         self.cuda.cuDeviceGetCount.side_effect = lambda out: write(
@@ -58,10 +59,40 @@ class TestTiny(unittest.TestCase):
         self.load.assert_not_called()
 
     def test_uuid_mismatch_or_library_missing(self):
-        self.invoke(["matrix", IDS[1]], 77)
+        self.assertNotIn("skip_reason", self.invoke(["matrix", IDS[1]], 77))
         self.cuda.cuDevicePrimaryCtxRetain.assert_not_called()
         self.load.side_effect = tiny.Unavailable("libcuda")
-        self.invoke(["matrix", IDS[1]], 77)
+        self.assertNotIn("skip_reason", self.invoke(["matrix", IDS[1]], 77))
+
+    def test_missing_and_damaged_libraries_are_distinct(self):
+        self.load.side_effect = self.real_load
+        for error, reason in ((FileNotFoundError(), "missing_tool"), (PermissionError(), "permission"),
+                              (OSError("invalid ELF header"), None)):
+            with self.subTest(error=error), patch.object(tiny.c, "CDLL", side_effect=error):
+                result = self.invoke(["matrix", IDS[0]], 77)
+                self.assertEqual(result.get("skip_reason"), reason)
+                self.assertEqual(result.get("unavailable"), "cuda" if reason else None)
+        with patch.dict(os.environ, {"CUDA_VISIBLE_DEVICES": ",".join(IDS)}), \
+                patch.object(tiny.c, "CDLL", side_effect=[self.cuda, FileNotFoundError()]):
+            result = self.invoke(["nccl", *IDS], 77)
+            self.assertEqual(result["unavailable"], "nccl")
+            self.assertEqual(result["skip_reason"], "missing_tool")
+            self.cuda.cuInit.assert_not_called()
+
+    def test_matrix_interface_missing_is_local(self):
+        self.load.side_effect = self.real_load
+        with patch.object(tiny.c, "CDLL", return_value=Mock(spec=list(tiny.DRIVER))):
+            result = self.invoke(["matrix", IDS[0]], 77)
+            self.assertEqual(result["unavailable"], "matrix")
+            self.assertEqual(result["skip_reason"], "unsupported")
+            self.assertIn("cuModuleLoadData", result["message"])
+
+    def test_only_known_unsupported_driver_codes_are_skippable(self):
+        for function, rc, scope in (("cuInit", 800, "cuda"), ("cuInit", 100, None),
+                                    ("cuModuleLoadData", 222, "matrix"), ("cuCtxSynchronize", 801, None)):
+            with self.subTest(function=function, rc=rc), self.assertRaises(tiny.Unavailable) as error:
+                tiny._check(rc, Mock(__name__=function), ())
+            self.assertEqual(getattr(error.exception, "scope", None), scope)
 
     def test_matrix_exactly_one_launch(self):
         def respond(out, ptr, size):
