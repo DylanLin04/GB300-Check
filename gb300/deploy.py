@@ -130,7 +130,7 @@ def read(path):
 def command(*argv):
     try:
         return subprocess.check_output(argv, stderr=subprocess.DEVNULL, timeout=2, text=True).strip()
-    except (OSError, subprocess.SubprocessError):
+    except (OSError, subprocess.SubprocessError, UnicodeError):
         return ''
 
 release = dict(line.split('=', 1) for line in read('/etc/os-release').splitlines() if '=' in line)
@@ -145,7 +145,12 @@ profile = dict(arch=os.uname().machine, deb=command('dpkg', '--print-architectur
                system=release.get('ID', '').strip('"'), version=release.get('VERSION_ID', '').strip('"'),
                page=os.sysconf('SC_PAGE_SIZE'), boot=read('/proc/sys/kernel/random/boot_id'),
                missing_libs=[lib for lib in ('libcuda.so.1', 'libnccl.so.2') if not found(lib)])
-print(json.dumps([list(sys.version_info[:2]), [x for x in tools if not shutil.which(x)], profile]))
+missing = [x for x in tools if not shutil.which(x)]
+# A separate interpreter isolates native module loader failures. Do not open devices.
+probe = "from pyverbs import device, pd, cq, mr, qp, addr, wr, enums, pyverbs_error; print('ready')"
+if command(sys.executable, '-I', '-B', '-c', probe) != 'ready':
+    missing.append('pyverbs')
+print(json.dumps([list(sys.version_info[:2]), missing, profile]))
 """
 _BOOT = Path("/proc/sys/kernel/random/boot_id")
 _BOOT_RE = re.compile(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}")
@@ -188,7 +193,13 @@ def _platform_gap(p):
 
 def _describe(p):
     notes = [_platform_gap(p) or "Ubuntu 24.04 ARM64、64 KiB 页"]
-    notes.append("缺少或不可执行 " + "、".join(p["missing"]) if p["missing"] else "预检工具齐全")
+    missing = [tool for tool in p["missing"] if tool != "pyverbs"]
+    if missing:
+        notes.append("缺少或不可执行 " + "、".join(missing))
+    if not p["missing"]:
+        notes.append("预检工具齐全")
+    if "pyverbs" in p["missing"]:
+        notes.append("无法导入 pyverbs，请核对 python3-pyverbs、Python 和 RDMA 驱动配套版本")
     libs = p.get("missing_libs")
     if not isinstance(libs, list) or not all(isinstance(v, str) for v in libs):
         notes.append("未取得运行库信息")
@@ -203,6 +214,7 @@ _OFFLINE_TOOLS = {
     "ipmitool": ("ipmitool",), "iproute2": ("ip", "rdma", "devlink"),
     "ethtool": ("ethtool",), "iputils-ping": ("ping",),
     "util-linux": ("lscpu", "lsblk", "findmnt", "dmesg"), "libnccl2": ("libnccl.so.2",),
+    "python3-pyverbs": ("pyverbs",),
 }
 
 
@@ -235,7 +247,7 @@ def check_tools(hosts):
     platform = sum(not err and not _platform_gap(p) for p, err in results)
     libraries = sum(not err and p.get("missing_libs") == [] for p, err in results)
     n = len(hosts)
-    print(f"可运行采集程序 {ready}/{n}，预检工具齐全 {complete}/{n}")
+    print(f"可运行采集程序 {ready}/{n}，预检工具齐全 {complete}/{n}（含 pyverbs 导入检查）")
     print(f"Ubuntu 24.04 ARM64 和 64 KiB 页符合要求 {platform}/{n}，找到 CUDA 和 NCCL 运行库 {libraries}/{n}")
     if min(complete, platform, libraries) < n:
         _preparation(results)
@@ -284,7 +296,7 @@ tar --no-same-owner --no-same-permissions -xf -
 printf '%s  SHA256SUMS\n%s  install_on_gb300.sh\n' "$2" "$3" | sha256sum --quiet -c -
 sha256sum --quiet -c SHA256SUMS
 bash install_on_gb300.sh plan 2>&1 | tee plan.log
-if [[ "$4" == install ]] && ! grep -Fxq '已具备所需工具，无需安装' plan.log; then
+if [[ "$4" == install ]] && ! grep -Fxq -e '已具备所需工具，无需安装' -e '本次无可补装软件' plan.log; then
     grep -q '^待补装 ' plan.log || { echo '无法核实安装计划，未执行'; exit 1; }
     if (( EUID == 0 )); then
         bash install_on_gb300.sh install
@@ -354,6 +366,10 @@ def install_tools(hosts, root, logs, *, plan=False):
                 if not reason:
                     print(f"T{i:02d} 正在{phase}", flush=True)
                     reason = _send(host, stream, boot, hashes, action, log)
+                    log.seek(0)
+                    if any(line.startswith("跳过 python3-pyverbs".encode()) for line in log):
+                        print(f"T{i:02d} 跳过 python3-pyverbs，保留已有软件。请核对 Python、RDMA 依赖和该台部署日志。")
+                    log.seek(0, 2)
                 completed += not reason
                 result = reason or f"{phase}完成"
                 print(f"T{i:02d} {result}", flush=True)
