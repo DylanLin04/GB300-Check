@@ -1,0 +1,57 @@
+# 每行写设备编号、管理地址，用空格分开。地址来自本柜设备管理清单。
+# 同组共用只读账号，账号不同时可在地址后加空格和组名。不要在文件中写账号密码。
+# 只替换地址。暂时没有地址时，保留示例或删除对应的行。
+
+# 9 台 NVSwitch 交换托盘，脚本从每台读取 2 颗 ASIC
+NV01 https://nv01.invalid
+NV02 https://nv02.invalid
+NV03 https://nv03.invalid
+NV04 https://nv04.invalid
+NV05 https://nv05.invalid
+NV06 https://nv06.invalid
+NV07 https://nv07.invalid
+NV08 https://nv08.invalid
+NV09 https://nv09.invalid
+
+# 2 台带外交换机。Cumulus Linux 也可写成 OOB01 ssh://已配置的别名
+OOB01 https://oob01.invalid
+OOB02 https://oob02.invalid
+
+# 每张 BF3 自己的管理控制器，顺序与 T01 至 T18 一致
+BF01 https://bf01.invalid
+BF02 https://bf02.invalid
+BF03 https://bf03.invalid
+BF04 https://bf04.invalid
+BF05 https://bf05.invalid
+BF06 https://bf06.invalid
+BF07 https://bf07.invalid
+BF08 https://bf08.invalid
+BF09 https://bf09.invalid
+BF10 https://bf10.invalid
+BF11 https://bf11.invalid
+BF12 https://bf12.invalid
+BF13 https://bf13.invalid
+BF14 https://bf14.invalid
+BF15 https://bf15.invalid
+BF16 https://bf16.invalid
+BF17 https://bf17.invalid
+BF18 https://bf18.invalid
+
+# 填入全部电源框。按实际数量从 PS01 连续增加，整柜聚合管理接口只填一行。
+PS01 https://shelf01.invalid
+PS02 https://shelf02.invalid
+PS03 https://shelf03.invalid
+PS04 https://shelf04.invalid
+PS05 https://shelf05.invalid
+PS06 https://shelf06.invalid
+PS07 https://shelf07.invalid
+PS08 https://shelf08.invalid
+# 默认核对 48 个整流模块。数量不同时，去掉下一行开头的 # 并按本柜清单填入总数。
+# PSU_COUNT 48
+
+# 分别指向 A、B 两路总进线。共用一台 PDU 时，填两条不同的 Mains 资源地址。
+A https://feed-a.invalid
+B https://feed-b.invalid
+
+# 可选。如果有单独的整柜总输入有功功率传感器，去掉下一行开头的 # 并填入实际资源地址。
+# W https://meter.invalid/redfish/v1/Chassis/Rack/Sensors/InputPower
