@@ -19,14 +19,14 @@ FILES = (
     "scripts/07_run_storage.sh", "scripts/08_run_network.sh", "scripts/common.sh",
     "scripts/check_env.sh", "scripts/download_offline_deps.sh",
     *(f"gb300/{name}.py" for name in (
-        "__init__", "cabinet", "cumulus", "readonly", "supply", "switches", "targets",
+        "__init__", "access", "cabinet", "cumulus", "readonly", "supply", "switches", "targets",
         "acceptance", "checks", "deploy", "disks", "extras", "inventory_doc",
         "media", "modules", "pairs", "pair_transport", "pair_worker", "power", "preflight", "rack", "redfish", "report_gen",
         "session", "snapshot", "specs", "worker")),
     "tests/__init__.py",
     *(f"tests/test_{name}.py" for name in (
         "cabinet", "cumulus", "readonly", "supply", "switches",
-        "acceptance", "evidence", "forward", "functional", "graphics", "host", "management",
+        "acceptance", "access", "evidence", "forward", "functional", "graphics", "host", "management",
         "gpu_fabric", "pairs", "pair_reporting", "rdma_once",
         "media", "install", "deploy", "modules", "peripherals", "rack", "redfish", "report", "snapshot", "tiny")),
 )
