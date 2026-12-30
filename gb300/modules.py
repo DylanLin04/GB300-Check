@@ -7,6 +7,7 @@ import mmap
 import os
 from pathlib import Path
 import re
+import stat
 import subprocess
 import sys
 import time
@@ -195,7 +196,7 @@ try:
     os.close(fd)
     sys.exit(0 if count == 4096 else 4)
 except PermissionError:
-    sys.exit(3 if checking_identity else 5)
+    sys.exit(5)
 except OSError as exc:
     if not checking_identity and exc.errno in (errno.ENOSYS, errno.EOPNOTSUPP):
         sys.exit(6)
@@ -213,11 +214,73 @@ def _bounded(argv, deadline, capture=False):
                           env=dict(os.environ, LC_ALL="C"), timeout=min(remaining, 2))
 
 
-def _read_disk(device, deadline):
+class _Denied(Exception):
+    """A scoped command still needs authorization. Keep checking the other devices."""
+
+
+def _sudo_once(sudo, argv, deadline):
+    remaining = min(2, deadline - time.monotonic())
+    if remaining <= 0:
+        raise subprocess.TimeoutExpired(argv, 0)
+    name = os.path.basename(argv[0])
+    try:
+        result = sudo(argv, remaining)
+    except OSError as exc:
+        raise _Denied(f"权限不足，无法启动 sudo 执行 {name}，请核对安装和授权") from exc
+    # sudo may print unrelated warnings (e.g. host resolution) even when
+    # the tool actually ran. Preserve the tool's I/O and reachability errors.
+    tool_error = re.sub(rb"(?m)^sudo:.*$", b"", result.stderr).strip()
+    if result.returncode and (
+            re.search(rb"permission denied|operation not permitted|^Sorry,|not in the sudoers|not allowed to execute",
+                      tool_error, re.I | re.M)
+            or (result.returncode == 1 and not tool_error and not result.stdout)):
+        raise _Denied(f"权限不足，sudo 未能执行 {name}，请核对本托盘的命令和设备权限")
+    return result
+
+
+def _privileged_read(path, deadline, sudo):
+    # dd cannot check the namespace itself. Verify the node before retrying and
+    # refuse symlinks again when opening. Keep the data stream entirely on /dev/null.
+    try:
+        info = os.lstat(path)
+        if not stat.S_ISBLK(info.st_mode):
+            return "INCOMPLETE", "目标不是块设备，未执行 sudo 读盘"
+        dev = Path("/sys/class/block") / os.path.basename(path) / "dev"
+        try:
+            identity = dev.read_text().strip()
+        except PermissionError:
+            record = _sudo_once(sudo, ["/usr/bin/cat", str(dev)], deadline)
+            identity = "" if record.returncode else record.stdout.decode("ascii", errors="replace").strip()
+        if identity != f"{os.major(info.st_rdev)}:{os.minor(info.st_rdev)}":
+            return "INCOMPLETE", "无法核实 NVMe 块设备身份，未执行 sudo 读盘"
+    except PermissionError as exc:
+        raise _Denied("权限不足，无法核实 NVMe 设备节点，请核对 /dev 访问权限") from exc
+    except OSError as exc:
+        return "INCOMPLETE", f"无法复核 NVMe 块设备身份（{type(exc).__name__}），未执行 sudo 读盘"
+    result = _sudo_once(sudo, ["/usr/bin/dd", "if=" + path, "of=/dev/null", "bs=4096",
+                               "count=1", "iflag=direct,nofollow,nonblock"], deadline)
+    # A short read or even EOF can exit successfully. Require both a complete
+    # record and the exact byte count. Do not copy either output stream to logs.
+    if result.returncode:
+        if b"Input/output error" in result.stderr:
+            return "FAIL", "sudo 单次读盘发生 I/O 错误"
+        return "INCOMPLETE", f"sudo 单次读盘异常，dd 退出码 {result.returncode}"
+    if re.search(rb"(?m)^1\+0 [^\n]*\n1\+0 [^\n]*\n4096 ", result.stderr):
+        return "PASS", "sudo 只读 4096 B 成功，未保存内容"
+    if re.search(rb"(?m)^0\+[01] ", result.stderr):
+        return "FAIL", "sudo 单次读取长度不足 4096 B"
+    return "INCOMPLETE", "无法核实 sudo 单次读盘长度"
+
+
+def _read_disk(device, deadline, sudo=None):
     path = device if device.startswith("/dev/") else "/dev/" + device
     if not re.fullmatch(r"/dev/nvme[0-9]+n[0-9]+", path):
         return "SKIP", "仅允许 NVMe 整盘命名空间"
+    if sudo is not None:
+        deadline = min(deadline, time.monotonic() + 2)
     rc = _bounded([sys.executable, "-I", "-B", "-c", _READ_ONCE, path], deadline).returncode
+    if rc == 5 and sudo is not None:
+        return _privileged_read(path, deadline, sudo)
     return {0: ("PASS", "只读 4096 B 成功，未保存内容"),
             3: ("INCOMPLETE", "无法确认块设备或执行直接读取"),
             4: ("FAIL", "读取失败或长度不足"),
@@ -231,23 +294,36 @@ class _MissingTool(Exception):
         self.reason = reason
 
 
-def _network_command(argv, deadline):
+def _network_command(argv, deadline, sudo=None, retried=None):
+    if sudo is not None:
+        deadline = min(deadline, time.monotonic() + 2)
     try:
         result = _bounded(argv, deadline, capture=True)
     except FileNotFoundError as exc:
         raise _MissingTool(f"未安装 {argv[0]}，不支持单次 ICMP 检查", "missing_tool") from exc
-    except PermissionError as exc:
-        raise _MissingTool(f"权限不足，无法执行 {argv[0]}", "permission") from exc
-    # 只有命令本身不可用才影响其他端口。路由错误和无应答分别保留。
+    except PermissionError:
+        result = None
+    # Only retry a ping that failed to start or create/bind its socket. A
+    # timeout, send error or missing reply must never trigger a second packet.
+    refused = result is None
+    if result is not None and result.returncode:
+        if argv[0] == "ping" and result.returncode == 2:
+            refused = bool(re.search(rb"(?:socket|SO_BINDTODEVICE|bind): (?:Operation not permitted|Permission denied)",
+                                     result.stderr))
+        if argv[0] == "ip":
+            refused = bool(re.search(rb"Operation not permitted|Permission denied", result.stderr))
+    if refused:
+        if sudo is None:
+            raise _MissingTool(f"权限不足，无法执行 {argv[0]} 或访问网络接口", "permission")
+        # argv is constructed below from fixed query forms, canonical IP
+        # addresses and a validated kernel interface name.
+        binary = {"ip": "/usr/bin/ip", "ping": "/usr/bin/ping"}[argv[0]]
+        result = _sudo_once(sudo, [binary, *argv[1:]], deadline)
+        if retried is not None and argv[0] not in retried:
+            retried.append(argv[0])
     if result.returncode and re.search(
             rb"(?:invalid|unknown|unrecognized|unsupported) option|option .* is unknown", result.stderr, re.I):
         raise _MissingTool(f"当前 {argv[0]} 版本不支持所需参数", "unsupported")
-    if argv[0] == "ping" and result.returncode == 2 and any(
-            token in result.stderr for token in (b"socket: Operation not permitted", b"socket: Permission denied")):
-        raise _MissingTool("权限不足，ping 无法创建套接字", "permission")
-    if argv[0] == "ip" and result.returncode == 1 and result.stderr.strip() in (
-            b"Cannot open netlink socket: Operation not permitted", b"Cannot open netlink socket: Permission denied"):
-        raise _MissingTool("权限不足，ip 无法访问网络接口信息", "permission")
     return result
 
 
@@ -255,8 +331,8 @@ class _IPQueryError(Exception):
     pass
 
 
-def _ip_json(args, deadline):
-    result = _network_command(["ip", "-j", *args], deadline)
+def _ip_json(args, deadline, sudo=None, retried=None):
+    result = _network_command(["ip", "-j", *args], deadline, sudo, retried)
     if result.returncode:
         raise _IPQueryError(f"ip {args[0]} 查询失败，退出码 {result.returncode}")
     try:
@@ -265,34 +341,42 @@ def _ip_json(args, deadline):
         raise _IPQueryError(f"ip {args[0]} 未返回有效的 JSON") from exc
 
 
-def _ping(interface, peer, deadline):
+def _ping(interface, peer, deadline, sudo=None):
+    if interface == "lo" or not re.fullmatch(r"[a-zA-Z0-9_][a-zA-Z0-9_.-]{0,14}", interface):
+        return "SKIP", "接口名无效"
+    retried = []
     src, dst = (ipaddress.ip_address(str(peer[key])) for key in ("src", "dst"))
     if (src.version != dst.version or src == dst or
             any(a.is_unspecified or a.is_loopback or a.is_multicast or "%" in str(a)
                 for a in (src, dst))):
         return "SKIP", "地址无效"
-    interfaces = _ip_json(["addr", "show"], deadline)
+    interfaces = _ip_json(["addr", "show"], deadline, sudo, retried)
     bindings = {(i["ifname"], ipaddress.ip_address(a["local"]))
                 for i in interfaces for a in i.get("addr_info", []) if "local" in a}
     if (interface, src) not in bindings or any(addr == dst for _, addr in bindings):
         return "INCOMPLETE", "源地址不属于目标接口或对端为本机"
-    route = _ip_json(["route", "get", str(dst), "from", str(src)], deadline)
+    route = _ip_json(["route", "get", str(dst), "from", str(src)], deadline, sudo, retried)
     if (len(route) != 1 or route[0].get("dev") != interface
             or route[0].get("type", "unicast") != "unicast"
             or (peer.get("automatic") and any(k in route[0] for k in ("gateway", "via", "multipath")))):
         return "INCOMPLETE", "路由未指向目标接口或非单播"
     proc = _network_command(["ping", "-n", "-I", interface, "-I", str(src), "-c", "1",
-                             "-W", "1", "-w", "1", str(dst)], deadline)
+                             "-W", "1", "-w", "1", str(dst)], deadline, sudo, retried)
+    prefix = "sudo 执行 " + "、".join(retried) + "，" if retried else ""
     if proc.returncode == 0:
-        return "PASS", f"{src} → {dst} 单次 ICMP 应答，仅证明 IP 可达"
-    return ("FAIL", f"{src} → {dst} 单次 ICMP 无应答") if proc.returncode == 1 else ("ERROR", f"ping 执行异常，退出码 {proc.returncode}")
+        return "PASS", prefix + f"{src} → {dst} 单次 ICMP 应答，仅证明 IP 可达"
+    if proc.returncode == 1:
+        return "FAIL", prefix + f"{src} → {dst} 单次 ICMP 无应答"
+    return "ERROR", prefix + f"ping 执行异常，退出码 {proc.returncode}"
 
 
-def _check(item, deadline, func, *args):
+def _check(item, deadline, func, *args, sudo=None):
     if time.monotonic() >= deadline:
         return _row(item, "SKIP", "达到主机项目时限，未执行")
     try:
-        return _row(item, *func(*args, deadline))
+        return _row(item, *func(*args, deadline, sudo=sudo))
+    except _Denied as exc:
+        return _row(item, "UNKNOWN", str(exc), "permission")
     except _MissingTool:
         raise
     except _IPQueryError as exc:
@@ -303,7 +387,7 @@ def _check(item, deadline, func, *args):
         return _error(item, exc)
 
 
-def _storage(facts, deadline):
+def _storage(facts, deadline, sudo=None):
     records = facts.get("disks") or []
     disks = [str(d.get("device") or "").removeprefix("/dev/") for d in records]
     if (len(disks) != 3 or len(set(disks)) != 3 or
@@ -312,10 +396,10 @@ def _storage(facts, deadline):
         return
     for name, record in sorted(zip(disks, records)):
         item = "nvme/" + name
-        yield _planned_skip(item, record) or _check(item, deadline, _read_disk, name)
+        yield _planned_skip(item, record) or _check(item, deadline, _read_disk, name, sudo=sudo)
 
 
-def _network(facts, peers, deadline):
+def _network(facts, peers, deadline, sudo=None):
     records = facts.get("ports") or []
     ports = [p.get("interface") for p in records if p.get("interface")]
     physical = [p.get("rdma_port") or p.get("interface") for p in records]
@@ -345,13 +429,13 @@ def _network(facts, peers, deadline):
             yield _row(item, "SKIP", *missing_tool)
         else:
             try:
-                yield _check(item, deadline, _ping, name, peers[name])
+                yield _check(item, deadline, _ping, name, peers[name], sudo=sudo)
             except _MissingTool as exc:
                 missing_tool = (str(exc), exc.reason)
                 yield _row(item, "SKIP", *missing_tool)
 
 
-def run(facts, peers, modules):
+def run(facts, peers, modules, *, sudo=None):
     """Only run requested host modules, in order, within one shared time budget."""
     if not isinstance(modules, list) or not all(isinstance(x, str) for x in modules):
         return []
@@ -374,7 +458,7 @@ def run(facts, peers, modules):
             results.append(_row(item, "SKIP", stop))
             continue
         try:
-            results.extend(operation(*args, deadline))
+            results.extend(operation(*args, deadline, sudo=sudo))
         except Exception as exc:
             results.append(_error(item, exc))
     return results
