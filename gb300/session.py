@@ -1,4 +1,4 @@
-"""Immutable session evidence and derived GB300-Test module reports."""
+"""Preserve session evidence, rebuild module reports and verify delivery archives."""
 from collections import Counter, defaultdict
 from contextlib import ExitStack
 import csv
