@@ -1,11 +1,12 @@
 """Offline module dispatch checks using synthetic tray facts."""
 import json
+import subprocess
 import unittest
 from contextlib import ExitStack
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
-from gb300 import modules, power
+from gb300 import modules, power, session
 from gb300.worker import Context
 
 
@@ -53,17 +54,64 @@ class SelectedModules(unittest.TestCase):
         self.host.assert_called_once_with({}, {}, ["00_env", "05_cpu"])
         self.tiny.assert_not_called()
 
-    def test_host_failure_no_later_actions(self):
+    def test_host_failure_retained_without_blocking_other_modules(self):
         self.host.return_value = [dict(item="memory/node0", status="FAIL", detail="mismatch")]
         rows = self.run_plan(modules=["01_gpu", "02_comm_nvlink", "06_memory"])
-        self.assertEqual(rows[-1]["device"], "stop")
-        self.tiny.assert_not_called()
+        self.assertEqual(rows[0]["status"], "FAIL")
+        self.assertEqual(rows[-1]["device"], "NCCL")
+        self.assertEqual(self.tiny.call_count, 5)
 
-    def test_unclassified_skip_stops_later_actions(self):
+    def test_unclassified_host_skip_allows_guarded_matrix(self):
         self.host.return_value = [dict(item="nvme/nvme0n1", status="SKIP", detail="permission")]
         rows = self.run_plan(modules=["07_storage", "01_gpu"])
-        self.assertEqual(rows[-1]["device"], "stop")
+        self.assertEqual(rows[0]["status"], "SKIP")
+        self.assertEqual(rows[-1]["device"], "GPU3")
+        self.assertEqual(self.tiny.call_count, 4)
+
+    def test_host_exception_has_per_module_records(self):
+        self.host.side_effect = OSError
+        rows = self.run_plan(modules=["05_cpu", "06_memory", "07_storage", "08_network", "01_gpu"])
+        self.assertEqual({r["device"] for r in rows[:4]},
+                         {"cpu/coverage", "memory/coverage", "nvme/coverage", "icmp/coverage"})
+        self.assertTrue(all("OSError" in r["summary"] and r["status"] == "UNKNOWN" for r in rows[:4]))
+        self.assertEqual(self.tiny.call_count, 4)
+
+    def test_invalid_host_records_remain_archivable(self):
+        for result in (OSError, {"item": "oops"}, [None], [{"item": "cpu/core1", "status": "PASS"}]):
+            with self.subTest(result=result):
+                self.host.side_effect = [result]
+                ctx = Context("T01", "tray01", ["tray01"])
+                data = power.run(ctx, SimpleNamespace(run=self.host), "", dict(self.plan, modules=["05_cpu"]))
+                self.assertEqual(data["rows"][0]["status"], "UNKNOWN")
+                data["rows"][0]["evidence"] = ["functional/host_once"]
+                logs = session._module_logs("05_cpu", data["rows"], {"functional": data["raw"]})
+                self.assertEqual(logs["functional"]["host_once"][0]["item"], "cpu/coverage")
+
+    def test_restore_failure_ends_only_this_tray(self):
+        self.host.return_value = [dict(item="cpu/affinity", status="INCOMPLETE", detail="未恢复", stop_tray=True)]
+        rows = self.run_plan(modules=["05_cpu", "01_gpu", "02_comm_nvlink"])
+        self.assertEqual([r["status"] for r in rows], ["UNKNOWN"] + ["SKIP"] * 5)
+        self.assertEqual(self.guard.call_args.args[2], "gate_after")
         self.tiny.assert_not_called()
+
+    def test_matrix_failure_keeps_other_cards_and_excludes_collective(self):
+        self.tiny.side_effect = [("FAIL", "计算错误", {})] + [("PASS", "ok", {})] * 3
+        rows = self.run_plan(modules=["01_gpu", "02_comm_nvlink"])
+        self.assertEqual([r["status"] for r in rows], ["FAIL"] + ["PASS"] * 3 + ["SKIP"])
+        self.assertIn("GPU0", rows[-1]["summary"])
+        self.assertEqual(rows[-1]["details"]["skip_reason"], "prerequisite")
+        self.assertEqual(rows[-1]["evidence"], ["once_GPU0"])
+        self.assertEqual([c.args[2] for c in self.guard.call_args_list],
+                         ["gate_initial", "gate_GPU0", "gate_GPU1", "gate_GPU2", "gate_GPU3", "gate_after"])
+        self.assertEqual(self.tiny.call_count, 4)
+
+    def test_indeterminate_gpu_result_stops_without_retry(self):
+        self.tiny.return_value = ("UNKNOWN", "子进程超时", {})
+        rows = self.run_plan(modules=["01_gpu", "02_comm_nvlink"])
+        self.assertEqual([r["status"] for r in rows], ["UNKNOWN"] + ["SKIP"] * 4 + ["UNKNOWN"])
+        self.assertEqual(rows[-1]["device"], "stop")
+        self.assertTrue(all("GPU0" in r["summary"] and "超时" in r["summary"] for r in rows[1:]))
+        self.tiny.assert_called_once()
 
     def test_tagged_host_skip_and_partial_peers_allow_matrix(self):
         self.host.return_value = [
@@ -95,8 +143,12 @@ class SelectedModules(unittest.TestCase):
         self.assertEqual(rows[-1]["status"], "SKIP")
         self.assertEqual(rows[-1]["details"], {"skip_reason": "unsupported"})
         self.assertEqual(rows[-1]["evidence"], [])
+        rows = self.run_plan(modules=["02_comm_nvlink"], skip_nccl="IMEX 查询失败", nccl_reason="prerequisite")
+        self.assertEqual(rows[0]["status"], "SKIP")
+        self.assertEqual(rows[0]["details"], {"skip_reason": "prerequisite"})
         rows = self.run_plan(modules=["02_comm_nvlink"], skip_nccl=True)
-        self.assertEqual(rows[-1]["device"], "stop")
+        self.assertEqual(rows[0]["device"], "stop")
+        self.assertEqual(rows[1]["status"], "SKIP")
         self.assertEqual(self.tiny.call_count, 4)
 
     def test_unknown_gpu_skip_and_after_guard_stop(self):
@@ -110,18 +162,39 @@ class SelectedModules(unittest.TestCase):
         self.assertEqual(rows[-1]["device"], "stop")
         self.assertEqual(rows[-1]["summary"], "温度异常")
 
-    def test_guard_and_timeout_stop_without_retries(self):
+    def test_guard_failure_lists_every_skipped_module_and_stops(self):
         self.guard.return_value = "busy"
-        self.run_plan(modules=["01_gpu", "05_cpu"])
-        self.guard.return_value = ""
-        with patch.object(power.time, "monotonic", side_effect=[0, 1, 30, 31, 32, 33]):
-            rows = self.run_plan(modules=["01_gpu"])
+        rows = self.run_plan(modules=sorted(power.ACTIVE_MODULES))
         self.assertEqual(rows[-1]["device"], "stop")
+        self.assertEqual({r["device"] for r in rows[:-1]},
+                         {"cpu/coverage", "memory/coverage", "nvme/coverage", "icmp/coverage",
+                          "GPU0", "GPU1", "GPU2", "GPU3", "NCCL"})
+        self.assertTrue(all(r["status"] == "SKIP" and r["summary"] == "busy" for r in rows[:-1]))
         self.tiny.assert_not_called()
         self.host.assert_not_called()
 
+    def test_time_budget_excludes_remaining_actions_and_rechecks_guard(self):
+        with patch.object(power.time, "monotonic", side_effect=[0, 1, 30, 31, 32, 33]):
+            rows = self.run_plan(modules=["01_gpu"])
+        self.assertEqual(len(rows), 4)
+        self.assertTrue(all(r["status"] == "SKIP" and "时间" in r["summary"] for r in rows))
+        self.assertEqual(self.guard.call_args.args[2], "gate_after")
+        self.tiny.assert_not_called()
+
 
 class ChildResponse(unittest.TestCase):
+    def test_completed_failure_and_unconfirmed_process_are_distinct(self):
+        ids = ["GPU-0"]
+        child = dict(mode="matrix", uuids=ids, status="FAIL", message="计算错误")
+        for rc, status in ((1, "FAIL"), (-9, "UNKNOWN"), (77, "UNKNOWN"), (0, "UNKNOWN")):
+            with self.subTest(rc=rc), patch.object(power.subprocess, "run") as run:
+                run.return_value = Mock(returncode=rc, stdout=json.dumps(child).encode(), stderr=b"")
+                ctx = Context("T01", "tray01", ["tray01"])
+                self.assertEqual(power.tiny_once(ctx, "", "matrix", ids, "once_GPU0")[0], status)
+        with patch.object(power.subprocess, "run", side_effect=subprocess.TimeoutExpired("test", 9)):
+            ctx = Context("T01", "tray01", ["tray01"])
+            self.assertEqual(power.tiny_once(ctx, "", "matrix", ids, "once_GPU0")[0], "UNKNOWN")
+
     def test_only_explicit_missing_capability_allows_continue(self):
         ids = ["GPU-0"]
         child = dict(mode="matrix", uuids=ids, status="SKIP", message="不支持",
