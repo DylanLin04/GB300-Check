@@ -13,18 +13,6 @@ ROLES = {
 }
 
 
-def host_scope(ctx):
-    # Do not count a live host endpoint as a separate device inspection.
-    for key, note in (
-        ("nvlink", "已安排 GPU 侧 NVLink 检查，无法从托盘逐台核实 9 台交换托盘的机身和 18 颗交换芯片"),
-        ("oob", "计算托盘不提供 2 台带外交换机的内部端口和告警状态"),
-        ("psu", "托盘传感器不能确认全柜每个整流模块的序列号和均流状态"),
-        ("rack_w", "无法从各托盘的功耗推算整柜输入功率和双路供电状态"),
-        ("bf3", "主机侧网口不能确认 18 张 BF3 的 DPU 内部健康状态"),
-    ):
-        ctx.add("management", key, "SKIP", note, {"skip_reason": "unsupported"})
-
-
 def _text(value):
     if not isinstance(value, str):
         return ""
