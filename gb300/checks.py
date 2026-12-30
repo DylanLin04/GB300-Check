@@ -362,8 +362,11 @@ def _imex(ctx):
     if address_note:
         note += "，" + address_note
     evidence = ["gpu_imex"]
-    if source == "nodes_config.cfg":
+    denied = getattr(ctx, "raw", {}).get("gpu_imex_nodes", {}).get("skip_reason") == "permission"
+    if source == "nodes_config.cfg" or denied:
         evidence.append("gpu_imex_nodes")
+    if denied and status != "FAIL":
+        status = "UNKNOWN"
     ctx.add("fabric", "IMEX", status, note,
             dict(domains=domains, query_failed=bool(rc), node_count=len(nodes), expected=expected,
                  off=off, missing=missing, down=down, source=source), evidence)
