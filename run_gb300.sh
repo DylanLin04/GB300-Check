@@ -5,10 +5,23 @@ source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/scripts/common.sh"
 
 if (( $# == 0 )); then
   if [[ ! -t 0 ]]; then run_module --help; fi
-  echo "NVIDIA GB300 NVL72 整柜检查总控台"
-  echo "1. 准备离线包    2. 检查配置    3. 读取管理快照    4. 汇总并打包"
-  echo "5. 列出模块      6. 离线自检    0. 退出"
-  read -r -p "请选择操作 > " choice
+  cat <<'MENU'
+NVIDIA GB300 NVL72 整柜检查
+
+  准备电脑    1. 制作离线包和校验文件           --prepare
+  现场主控    2. 核对程序和本地配置             --deploy
+              3. 读取机柜管理快照，生成报告     --start
+              4. 校验并打包最近一次检查的结果   --finish
+
+  其他操作    5. 查看模块编号、脚本和结果目录   --list
+              6. 用模拟数据检查程序             --unit-test
+              0. 退出
+
+每次选一项。菜单不连接设备。要打包指定批次，请退出后运行
+bash run_gb300.sh --finish 测试编号
+主机清点和单次功能验证的条件及命令见 docs/测试详细手册.md。
+MENU
+  read -r -p "请输入操作编号 > " choice
   case "$choice" in
     1) set -- --prepare ;;
     2) set -- --deploy ;;
@@ -17,12 +30,12 @@ if (( $# == 0 )); then
     5) set -- --list ;;
     6) set -- --unit-test ;;
     0) exit 0 ;;
-    *) echo '无效选项' >&2; exit 2 ;;
+    *) echo '请输入 0 到 6 中的一个数字。' >&2; exit 2 ;;
   esac
 fi
 case "$1" in
   --unit-test|--test|test)
-    [[ $# == 1 ]] || exit 2
+    [[ $# == 1 ]] || { echo '离线自检只需执行 bash run_gb300.sh --unit-test' >&2; exit 2; }
     exec python3 -B -m unittest discover -v ;;
   --download|download|--prepare) shift; exec bash scripts/download_offline_deps.sh "$@" ;;
   --check|check) shift; exec bash scripts/check_env.sh "$@" ;;
