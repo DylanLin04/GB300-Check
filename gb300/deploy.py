@@ -29,7 +29,8 @@ def payload(tray, host, hosts, active=None):
     # Never interpolate configuration into shell commands. Only bundled Python
     # modules are compiled, while configuration crosses as JSON literals.
     names = ["worker", "extras", "checks", "disks"] if active is None else ["worker", "modules", "power"]
-    lines = ["import json, types, sys, os, signal", "signal.alarm(75)" if active is None else "signal.alarm(36)"]
+    lines = ["import json, types, sys, os, signal", "if sys.version_info < (3, 9): sys.exit(78)",
+             "signal.alarm(75)" if active is None else "signal.alarm(36)"]
     for name in names:
         source = (ROOT / (name + ".py")).read_text(encoding="utf-8")
         lines += [f"{name}=types.ModuleType('{name}')", f"exec(compile({source!r},'{name}.py','exec'),vars({name}))"]
@@ -51,6 +52,18 @@ def ssh_command(host, command):
     return [*SSH, *(["-l", user] if user else []), host, command]
 
 
+def _runtime_gap(rc, stderr):
+    if rc == 78:
+        return "unsupported", "当前 Python 版本不支持采集程序，需要 Python 3.9 或更高版本"
+    if rc in (126, 127):
+        for tool in ("python3", "timeout"):
+            if tool in stderr:
+                if rc == 126:
+                    return "permission", f"权限不足，不能执行 {tool}"
+                return "missing_tool", f"缺少 {tool}，本托盘不支持主机清点"
+    return None
+
+
 def fetch(index, hosts, local=False, active=None):
     tray, host = f"T{index+1:02d}", hosts[index]
     seconds = 85 if active is None else 42
@@ -62,11 +75,18 @@ def fetch(index, hosts, local=False, active=None):
         p = subprocess.run(cmd, input=payload(tray, host, hosts, active), capture_output=True, timeout=seconds)
         ctx.raw["transport"] = dict(rc=p.returncode, stderr=p.stderr.decode(errors="replace")[-2048:])
         if p.returncode:
+            gap = _runtime_gap(p.returncode, ctx.raw["transport"]["stderr"])
+            if gap and active is None:
+                ctx.add(section, "transport", "SKIP", gap[1], {"skip_reason": gap[0]}, "transport")
+                return ctx.finish()
             raise ValueError(f"清点进程退出 {p.returncode}")
         result = json.loads(p.stdout)
         if (result["tray"] != tray or result["host"] != host or not isinstance(result["raw"], dict)
+                or not all(isinstance(result[k], str) for k in ("started", "finished"))
                 or not isinstance(result["rows"], list) or not result["rows"] or any(
                     r["tray"] != tray or not isinstance(r["details"], dict) or
+                    not isinstance(r["section"], str) or not isinstance(r["evidence"], list) or
+                    not all(isinstance(k, str) for k in r["evidence"]) or
                     not isinstance(r["summary"], str) or not isinstance(r["device"], str)
                     or r["status"] not in ("PASS","FAIL","WARN","SKIP","UNKNOWN") for r in result["rows"])):
             raise ValueError("托盘身份或输出结构错误")
@@ -88,7 +108,8 @@ def check_tools(hosts):
     """Verify the runtime used for in-memory distribution, without installing software."""
     from concurrent.futures import ThreadPoolExecutor
     probe = b"""import sys, shutil, json
-tools = 'lscpu lspci nvme ip ethtool rdma devlink ipmitool dmidecode nvidia-smi nvidia-imex-ctl ping'.split()
+tools = ('lscpu lsblk findmnt ls uname dmesg getconf dpkg-query systemctl lspci nvme ip ethtool '
+         'rdma devlink ipmitool dmidecode nvidia-smi nvidia-imex-ctl ping').split()
 print(json.dumps([list(sys.version_info[:2]), [x for x in tools if not shutil.which(x)]]))
 """
 
@@ -96,19 +117,26 @@ print(json.dumps([list(sys.version_info[:2]), [x for x in tools if not shutil.wh
         host = hosts[index]
         cmd = ssh_command(host, "timeout -k 1 8 python3 -I -B -")
         try:
-            proc = subprocess.run(cmd, input=probe, capture_output=True, timeout=16, check=True)
+            proc = subprocess.run(cmd, input=probe, capture_output=True, timeout=16)
+            if proc.returncode:
+                gap = _runtime_gap(proc.returncode, proc.stderr.decode(errors="replace"))
+                return False, False, gap[1] if gap else "无法运行采集程序，请核对 SSH、timeout 和 Python"
             version, missing = json.loads(proc.stdout)
             if not isinstance(missing, list) or version < [3, 9]:
-                return False, "请核对 Python 版本"
-            note = "缺少 " + "、".join(missing) if missing else "程序与采集工具就绪"
-            return not missing, note
+                return False, False, "请核对 Python 版本，要求 3.9 及以上"
+            note = ("可清点，缺少或不可执行 " + "、".join(missing) + "，相关项目可能跳过"
+                    if missing else "程序与采集工具就绪")
+            return True, not missing, note
         except (subprocess.SubprocessError, OSError, ValueError, TypeError):
-            return False, "连接、解释器或工具检查失败"
+            return False, False, "连接、解释器或工具检查失败"
 
     with ThreadPoolExecutor(max_workers=3) as pool:
         results = list(pool.map(check, range(len(hosts))))
-    for i, (ok, text) in enumerate(results, 1):
+    for i, (_, _, text) in enumerate(results, 1):
         print(f"T{i:02d}", text)
-    count = sum(ready for ready, _ in results)
-    print(f"整柜环境就绪 {count}/18")
-    return 0 if count == 18 else 1
+    count = sum(ready for ready, _, _ in results)
+    complete = sum(full for _, full, _ in results)
+    print(f"可运行采集程序 {count}/{len(hosts)}，预检工具齐全 {complete}/{len(hosts)}")
+    if complete < len(hosts):
+        print("已获准时，可继续只读清点可访问的托盘。具体缺项和原因见采集报告。")
+    return 0 if count == len(hosts) else 1
