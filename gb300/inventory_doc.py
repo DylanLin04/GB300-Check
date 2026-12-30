@@ -29,8 +29,15 @@ def _csv_cell(value):
 def _md(value):
     if value is None or value == "":
         return "—"
+    if isinstance(value, list):
+        return "、".join(map(_md, value)) or "—"
     text = html.escape(" ".join(str(value).split()), quote=False)
     return re.sub(r"[|\\`*[\]~]", lambda m: f"&#{ord(m[0])};", text)
+
+
+def _session_label(tag, rack_id):
+    label = f"- **测试编号**　{_md(tag)}"
+    return label + (f"　｜　**机柜编号**　{_md(rack_id)}" if rack_id else "")
 
 
 def _table(lines, headers, rows):
@@ -103,7 +110,7 @@ def _asset_tables(lines, rows):
         lines += ["## 逐设备清单", "", "本次未取得可列入清单的设备标识或版本。请在清册 CSV 中核对未采集的原因。", ""]
         return
     lines += ["## 逐设备清单", "",
-              "展开 RACK 查看机柜设备，展开 T01～T18 查看对应托盘。序列号缺失时显示 UUID，型号缺失时显示部件号。"
+              "按托盘编号展开查看。机柜级设备有记录时单列在 RACK。序列号缺失时显示 UUID，型号缺失时显示部件号。"
               "同一设备可能有多条记录，核对数量时请按设备标识去重。", ""]
     for tray, entries in sorted(grouped.items()):
         lines += [f"<details><summary>{_md(tray)} · {len(entries)} 条资产记录</summary>", ""]
@@ -213,7 +220,7 @@ def build_inventory_dossier(folder, doc, names, addresses):
     data = _dossier(folder.name.removeprefix("session_"), doc, addresses)
     rows = doc.get("rows") or []
     md = ["# NVIDIA GB300 NVL72 整柜软硬件型号、序列号与版本清册", "",
-          f"- **测试编号**　{_md(data['session_id'])}　｜　**机柜编号**　{_md(data['rack_id'])}",
+          _session_label(data["session_id"], data.get("rack_id")),
           f"- **检查范围**　{SCOPES.get(data['scope'], '未知')}　｜　**会话目录**　{_md(folder.name)}", ""]
     if data["scope"] == "management":
         md += ["**本次只查管理面。** 请先看下方的型号与版本分布，再到文末的逐设备清单核对序列号。"
@@ -221,11 +228,11 @@ def build_inventory_dossier(folder, doc, names, addresses):
     else:
         md += [f"**主机侧清点结果**　已取得 {data['online_trays']}/18 台托盘的启动标识。"
                f"按 UUID 识别 {data['total_gpus_detected']} 张 GPU，按序列号识别 {data['total_nics_detected']} 张网卡、"
-               f"{data['total_nvmes_detected']} 块 NVMe。带外清点的设备单独列在文末。", ""]
+               f"{data['total_nvmes_detected']} 块 NVMe。逐件记录见文末。", ""]
     md += ["“—”表示未取得该字段，不能按零处理。用表格软件打开配套 CSV 时，请把序列号列设为文本，保留开头的 0。", "",
-           "## 一、整柜软件、驱动与固件版本基线总表", "",
+           "## 一、整柜软件、驱动与固件实测版本", "",
            "先看“已知 / 目标”，再看“跨托盘一致性”。主机项按 18 台核对，GPU 项按 72 张核对。"
-           "发现多个版本时，按下表的位置逐台核实。即使版本一致，也要与本柜批准的版本清单核对。", ""]
+           "发现多个版本时，按下表的位置逐台核实。版本一致仅表示这些位置的实测值相同。", ""]
     _table(md, ("软件或固件", "实测型号或版本", "已知 / 目标", "跨托盘一致性"),
            ((v["label"], "、".join(v["values"]), f"{v['observed']} / {v['expected']}",
              "一致" if v["consistent"] else "不一致" if len(v["values"]) > 1 else "证据不足")
@@ -237,7 +244,7 @@ def build_inventory_dossier(folder, doc, names, addresses):
                "驱动支持的 CUDA 上限只说明驱动兼容范围，已采集的软件包版本请查配套清册的 JSON 或 CSV。", ""]
         _table(md, ("类别", "型号或部件号", "版本或固件", "位置"), models)
     else:
-        md += ["未取得可汇总的型号或版本。请先核对本次检查范围和管理快照中的设备信息。", ""]
+        md += ["未取得可汇总的型号或版本。请在补测清单中查看对应托盘和原因。", ""]
     for title, source, columns, fields in (
         ("二、计算托盘主机、CPU 与内存硬件明细", "trays",
          "托盘 主机地址 整机型号 主板型号 主机序列号 BIOS BMC固件 CPU型号 插槽数 核数 可见内存（GiB） 页大小（B） IMEX Persistenced",
@@ -247,8 +254,8 @@ def build_inventory_dossier(folder, doc, names, addresses):
          "托盘 GPU 型号 UUID 序列号 驱动 VBIOS 可见显存（MiB） 功率上限（W） 就绪端点数 Fabric 注册域",
          "tray device model uuid serial driver vbios memory_mib power_limit_w active_nvlinks fabric cluster_uuid"),
         ("四、外部网卡（ConnectX-8 / BlueField-3）硬件与固件清册", "nics",
-         "托盘 RDMA端口 接口名 PCIe地址 型号 序列号 固件 PSID 链路类型 链路状态 速率（Gb/s） 预期（Gb/s） 备用口 FEC计数状态",
-         "tray device interface pci model serial firmware board_id link_layer state rate_gbps expected_rate_gbps standby fec_status"),
+         "托盘 RDMA端口 接口名 IPv4/前缀 PCIe地址 型号 序列号 固件 PSID 链路类型 链路状态 速率（Gb/s） FEC计数状态",
+         "tray device interface ipv4_cidrs pci model serial firmware board_id link_layer state rate_gbps fec_status"),
         ("五、本地 NVMe 存储型号、序列号与固件清册", "nvmes",
          "托盘 控制器 命名空间 用途 型号 序列号 固件 容量（TB） 协商速率（GT/s） 通道数",
          "tray device namespace role model serial firmware capacity_tb pcie_gts pcie_lanes"),
