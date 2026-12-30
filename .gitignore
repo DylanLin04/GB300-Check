@@ -1,0 +1,31 @@
+# Local configuration and reference material
+/hosts.txt
+/site.json
+/configs/hosts.txt
+/configs/bmc.txt
+/configs/*.json
+!/configs/*.example.json
+!/configs/gb300_theoretical_specs.json
+/.env
+/.local/
+*.pem
+*.key
+*.crt
+*.cer
+.DS_Store
+
+# Offline software and acceptance reports
+/offline_bundle/
+/reports/
+/session_*/
+*.log
+*.csv
+*.tar
+*.tar.gz
+*.zip
+*.sha256
+
+# Python
+__pycache__/
+*.py[cod]
+.pytest_cache/
