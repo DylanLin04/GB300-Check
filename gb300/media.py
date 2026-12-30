@@ -1,6 +1,8 @@
 """Pack the offline program from a fixed release list. Never walk the working tree."""
 import hashlib
-import io
+import json
+import re
+import subprocess
 from pathlib import Path
 import tarfile
 from tempfile import TemporaryDirectory
@@ -9,6 +11,7 @@ BUNDLE = "gb300-check-offline.tar"
 PREFIX = "gb300-check/"
 FILES = (
     ".gitattributes", ".gitignore", "README.md", "run_gb300.sh",
+    "configs/apt_arm64.json", "scripts/install_on_gb300.sh",
     "configs/hosts.txt.example", "configs/site.example.json", "configs/bmc.txt.example",
     "configs/rack_devices.example.json", "configs/gb300_theoretical_specs.json",
     "docs/测试详细手册.md", "tools/gpu_gemm_bench.py",
@@ -23,8 +26,115 @@ FILES = (
     "tests/__init__.py",
     *(f"tests/test_{name}.py" for name in (
         "acceptance", "evidence", "functional", "graphics", "host", "management",
-        "media", "modules", "peripherals", "rack", "redfish", "report", "tiny")),
+        "media", "install", "deploy", "modules", "peripherals", "rack", "redfish", "report", "tiny")),
 )
+
+
+# These are release files. The software list was resolved for Ubuntu 24.04
+# ARM64 with an empty dpkg status, using signed Ubuntu and NVIDIA indexes.
+SOURCES = {"ubuntu": "https://ports.ubuntu.com/ubuntu-ports/",
+           "nvidia": "https://developer.download.nvidia.com/compute/cuda/repos/ubuntu2404/sbsa/"}
+LOCK = Path(__file__).resolve().parents[1] / "configs" / "apt_arm64.json"
+CACHE = "offline_bundle/apt_arm64/"
+SUMS = "offline_bundle/SHA256SUMS"
+REQUIRED = {"pciutils", "dmidecode", "nvme-cli", "ipmitool", "iproute2", "ethtool",
+            "iputils-ping", "util-linux", "libnccl2"}
+
+
+def packages():
+    result = {}
+    seen = set()
+    for item in json.loads(LOCK.read_text(encoding="utf-8")):
+        origin, _, path = item["path"].partition("/")
+        name, arch, version = item["name"], item["arch"], item["version"]
+        if (origin not in SOURCES or arch not in ("arm64", "all") or name in seen
+                or not re.fullmatch(r"[a-z0-9][a-z0-9+.-]*", name)
+                or not re.fullmatch(r"[\w.+~/-]+", path, re.ASCII) or path.startswith("/") or ".." in path
+                or Path(path).name != f"{name}_{version.split(':')[-1]}_{arch}.deb"
+                or (origin == "nvidia") != (name == "libnccl2")
+                or (name == "libnccl2" and (arch != "arm64" or "+cuda13." not in version))
+                or not re.fullmatch("[0-9a-f]{64}", item["sha256"])
+                or type(item["size"]) is not int or not 0 < item["size"] <= 300_000_000):
+            raise ValueError("ARM64 软件清单无效，请核对 " + name)
+        seen.add(name)
+        result[CACHE + Path(path).name] = dict(item, url=SOURCES[origin] + path)
+    if not REQUIRED <= seen:
+        raise ValueError("ARM64 软件清单缺少 " + "、".join(sorted(REQUIRED - seen)))
+    return result
+
+
+def _digest(stream):
+    h = hashlib.sha256()
+    for block in iter(lambda: stream.read(1024 * 1024), b""):
+        h.update(block)
+    return h.hexdigest()
+
+
+def _sha(path):
+    with path.open("rb") as stream:
+        return _digest(stream)
+
+
+def _valid(path, item):
+    return (not path.is_symlink() and path.is_file() and path.stat().st_size == item["size"]
+            and _sha(path) == item["sha256"])
+
+
+def _manifest(items):
+    return "".join(f"{item['sha256']}  apt_arm64/{Path(name).name}\n"
+                   for name, item in items.items()).encode("ascii")
+
+
+def _plain(root, name):
+    node = root
+    for part in Path(name).parts:
+        node = node / part
+        if node.is_symlink():
+            raise ValueError("路径包含符号链接 " + name)
+    return node
+
+
+def verify_tree(root):
+    """Check the extracted software against this release, before sending anything."""
+    root = Path(root)
+    items = packages()
+    cache = _plain(root, CACHE)
+    sums = _plain(root, SUMS)
+    if not sums.is_file() or sums.read_bytes() != _manifest(items):
+        raise ValueError("离线软件清单缺失或不符，请用本版 --prepare 生成完整离线包")
+    if {p.name for p in cache.glob("*.deb")} != {Path(name).name for name in items}:
+        raise ValueError("apt_arm64 内的软件包不全或混有其他版本")
+    for name, item in items.items():
+        if not _valid(root / name, item):
+            raise ValueError("软件包校验失败 " + name)
+    return len(items)
+
+
+def download(root):
+    root = Path(root)
+    items = packages()
+    cache = _plain(root, CACHE)
+    cache.mkdir(parents=True, exist_ok=True)
+    sums = _plain(root, SUMS)
+    print(f"整柜共用一份 Ubuntu 24.04 ARM64 离线软件，{len(items)} 个包，"
+          f"首次下载约 {sum(p['size'] for p in items.values()) / 1e6:.0f} MB。", flush=True)
+    with TemporaryDirectory(dir=cache) as temp:
+        for index, (name, item) in enumerate(items.items(), 1):
+            path = _plain(root, name)
+            if _valid(path, item):
+                continue
+            print(f"[{index}/{len(items)}] 下载并校验 {path.name}", flush=True)
+            partial = Path(temp) / path.name
+            cmd = ["curl", "-q", "-fLSs", "--proto", "=https", "--proto-redir", "=https",
+                   "--connect-timeout", "15", "--max-time", "900", "--retry", "2", "--limit-rate", "4000k",
+                   "--max-filesize", str(item["size"]), "--output", str(partial), item["url"]]
+            if subprocess.run(cmd).returncode or not _valid(partial, item):
+                raise ValueError(f"{path.name} 下载或 SHA256 校验失败。检查网络和版本后重新执行 --prepare，已校验的包会保留")
+            partial.replace(path)
+        checksum = Path(temp) / "SHA256SUMS"
+        checksum.write_bytes(_manifest(items))
+        checksum.replace(sums)
+    print("ARM64 软件包校验通过", verify_tree(root), flush=True)
 
 
 def _archive(path):
@@ -39,27 +149,37 @@ def _archive(path):
 
 
 def _checksum(path):
-    return f"{hashlib.sha256(path.read_bytes()).hexdigest()}  {path.name}\n"
+    return f"{_sha(path)}  {path.name}\n"
 
 
 def verify(path: Path) -> Path:
-    """Check the sidecar and each archive member without extracting anything."""
+    """Verify the external hash and all expected members without extracting."""
     try:
         path = _archive(path)
         sidecar = path.with_suffix(".tar.sha256")
         if not path.is_file() or not sidecar.is_file():
             raise ValueError("缺少离线包或配套的 .tar.sha256 文件")
-        if path.stat().st_size > 16 * 1024 * 1024 or sidecar.stat().st_size > 512:
+        items = packages()
+        if path.stat().st_size > sum(p["size"] for p in items.values()) + 16 * 1024 * 1024 or sidecar.stat().st_size > 512:
             raise ValueError("离线包或校验文件大小异常")
         if sidecar.read_text(encoding="utf-8") != _checksum(path):
             raise ValueError("离线包 SHA256 校验不符")
-        missing = {PREFIX + name for name in FILES}
+        missing = {PREFIX + name for name in (*FILES, SUMS, *items)}
         with tarfile.open(path, "r:") as archive:
             for member in archive:
                 if (member.name not in missing or member.type != tarfile.REGTYPE or
                         member.linkname or member.mode & 0o7000):
                     raise ValueError("离线包包含非发布文件、重复路径或异常文件类型")
                 missing.remove(member.name)
+                name = member.name[len(PREFIX):]
+                if name in items:
+                    expected = items[name]
+                    if member.size != expected["size"] or _digest(archive.extractfile(member)) != expected["sha256"]:
+                        raise ValueError("归档的软件包校验失败 " + name)
+                elif name in (SUMS, "configs/apt_arm64.json"):
+                    expected = _manifest(items) if name == SUMS else LOCK.read_bytes()
+                    if member.size != len(expected) or archive.extractfile(member).read() != expected:
+                        raise ValueError("归档的软件清单校验失败 " + name)
         if missing:
             raise ValueError("离线包缺少 " + ", ".join(sorted(missing)))
         return path
@@ -68,24 +188,26 @@ def verify(path: Path) -> Path:
 
 
 def prepare(root: Path, dest: Path = None) -> Path:
-    """Build reproducible media without accounts, host metadata or runtime files."""
+    """Fetch only verified ARM64 packages and pack the allowlisted release."""
     root = Path(root)
     path = _archive(dest if dest is not None else root.absolute().parent / BUNDLE)
     if root.is_symlink() or not root.is_dir():
         raise ValueError("请指定程序根目录")
+    for name in FILES:
+        if not _plain(root, name).is_file():
+            raise ValueError("缺少发布文件 " + name)
+    download(root)
     path.parent.mkdir(parents=True, exist_ok=True)
     with TemporaryDirectory(dir=path.parent) as tmp:
         staged = Path(tmp) / path.name
         with tarfile.open(staged, "x:", format=tarfile.USTAR_FORMAT) as archive:
-            for name in FILES:
-                source = root / name
-                if source.parent.is_symlink() or source.is_symlink() or not source.is_file():
-                    raise ValueError("缺少发布文件或存在符号链接 " + name)
-                data = source.read_bytes()
+            for name in (*FILES, SUMS, *packages()):
+                source = _plain(root, name)
                 member = tarfile.TarInfo(PREFIX + name)
                 member.mode = 0o755 if name.endswith(".sh") else 0o644
-                member.size = len(data)
-                archive.addfile(member, io.BytesIO(data))
+                member.size = source.stat().st_size
+                with source.open("rb") as stream:
+                    archive.addfile(member, stream)
         sidecar = staged.with_suffix(".tar.sha256")
         sidecar.write_text(_checksum(staged), encoding="utf-8")
         verify(staged)
