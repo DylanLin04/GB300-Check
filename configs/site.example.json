@@ -1,4 +1,6 @@
 {
+  "imex_hosts": [],
+  "port_rules": [],
   "network": [],
   "firmware": {
     "bios": "",
