@@ -52,7 +52,7 @@ def parse(argv):
         description="""GB300 NVL72 整柜配置检查与单次功能验证
 
 现场只登录第一台计算托盘（T01）。
-完整清点请使用已获准的远端 root 权限。详见手册的“账号和内网”。
+用同一普通账号运行，入口命令前不加 sudo。受限的只读查询按需使用 sudo -n，详见手册的“账号和内网”。
 也可在管理机执行 bash run_gb300.sh --via-t01 T01的SSH别名 操作，将检查交给 T01。
   bash run_gb300.sh --prepare                  联网电脑下载 ARM64 软件，制作离线包
   bash run_gb300.sh --deploy --powered-safe    T01 预检 18 台主机，无安装动作
@@ -265,7 +265,7 @@ def _snapshot_gate(path, previous, rack, site, trays, record, modules=None, offl
                 new_time = datetime.fromisoformat(current["captured_at"].replace("Z", "+00:00"))
                 if not old_time.tzinfo or not new_time.tzinfo or new_time <= old_time:
                     return previous, "UNKNOWN", "管理快照更新后采集时间未严格递增或缺少时区"
-            # New power readings must also pass the original limits. Preserve the
+            # Recheck power and any configured limits on each update. Preserve the
             # initial rack findings (including identity and host coverage) below.
             reason = preflight.active_reason(fresh, current, trays, modules, offline)
             if reason:
