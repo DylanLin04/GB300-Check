@@ -31,19 +31,21 @@ def hosts_from(text):
     return hosts
 
 
-def payload(tray, host, hosts, active=None):
+def payload(tray, host, hosts, active=None, *, imex_hosts=None, imex_off=None, port_rules=None):
     # Never interpolate configuration into shell commands. Only bundled Python
     # modules are compiled, while configuration crosses as JSON literals.
     names = ["worker", "extras", "checks", "disks"] if active is None else ["worker", "modules", "power"]
     lines = ["import json, types, sys, os, signal", "if sys.version_info < (3, 9): sys.exit(78)",
-             "signal.alarm(75)" if active is None else "signal.alarm(36)"]
+             "signal.alarm(105)" if active is None else "signal.alarm(36)"]
     for name in names:
         source = (ROOT / (name + ".py")).read_text(encoding="utf-8")
         lines += [f"{name}=types.ModuleType('{name}')", f"exec(compile({source!r},'{name}.py','exec'),vars({name}))"]
     params = json.dumps([tray, host, hosts])
     lines += [f"ctx=worker.Context(*json.loads({params!r}))"]
     if active is None:
-        lines += ["result=worker.inspect(ctx,[extras,checks,disks])"]
+        options = json.dumps([imex_hosts or hosts, imex_off or [], port_rules or []])
+        lines += [f"ctx.imex_hosts,ctx.imex_off,ctx.port_rules=json.loads({options!r})",
+                  "result=worker.inspect(ctx,[extras,checks,disks])"]
     else:
         tiny = (ROOT.parent / "tools" / "gpu_gemm_bench.py").read_text(encoding="utf-8")
         lines += [f"result=power.run(ctx, modules, {tiny!r}, json.loads({json.dumps(active)!r}))"]
@@ -59,6 +61,8 @@ def ssh_command(host, command):
 
 
 def _runtime_gap(rc, stderr):
+    if rc and "sudo:" in stderr.lower():
+        return "permission", "远端 sudo -n 未获授权或无法执行，请管理员核对权限"
     if rc == 78:
         return "unsupported", "当前 Python 版本不支持采集程序，需要 Python 3.9 或更高版本"
     if rc in (126, 127):
@@ -70,15 +74,23 @@ def _runtime_gap(rc, stderr):
     return None
 
 
-def fetch(index, hosts, local=False, active=None):
+def _collector(command):
+    # Explicitly opt in per shell, never prompt for or transmit a password.
+    mode = os.environ.get("GB300_SUDO", "0")
+    if mode not in ("0", "1"):
+        raise ValueError("GB300_SUDO 只能设为 0 或 1")
+    return "sudo -n -- " + command if mode == "1" else command
+
+
+def fetch(index, hosts, local=False, active=None, **options):
     tray, host = f"T{index+1:02d}", hosts[index]
-    seconds = 85 if active is None else 42
+    seconds = 115 if active is None else 42
     cmd = [sys.executable, "-I", "-B", "-"] if local else ssh_command(
-        host, f"timeout -k 1 {seconds-4} python3 -I -B -")
+        host, _collector(f"timeout -k 1 {seconds-4} python3 -I -B -"))
     ctx = Context(tray, host, hosts)
     section = "host" if active is None else "function"
     try:
-        p = subprocess.run(cmd, input=payload(tray, host, hosts, active), capture_output=True, timeout=seconds)
+        p = subprocess.run(cmd, input=payload(tray, host, hosts, active, **options), capture_output=True, timeout=seconds)
         ctx.raw["transport"] = dict(rc=p.returncode, stderr=p.stderr.decode(errors="replace")[-2048:])
         if p.returncode:
             gap = _runtime_gap(p.returncode, ctx.raw["transport"]["stderr"])
@@ -136,7 +148,7 @@ def found(name):
     candidates.extend(os.path.join(d, name) for d in paths if os.path.isabs(d))
     return any(os.path.isfile(path) for path in candidates)
 
-profile = dict(arch=os.uname().machine, deb=command('dpkg', '--print-architecture'),
+profile = dict(root=os.geteuid() == 0, arch=os.uname().machine, deb=command('dpkg', '--print-architecture'),
                system=release.get('ID', '').strip('"'), version=release.get('VERSION_ID', '').strip('"'),
                page=os.sysconf('SC_PAGE_SIZE'), boot=read('/proc/sys/kernel/random/boot_id'),
                missing_libs=[lib for lib in ('libcuda.so.1', 'libnccl.so.2') if not found(lib)])
@@ -147,7 +159,7 @@ _BOOT_RE = re.compile(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}")
 
 
 def _probe(host):
-    cmd = ssh_command(host, "timeout -k 1 8 python3 -I -B -")
+    cmd = ssh_command(host, _collector("timeout -k 1 8 python3 -I -B -"))
     try:
         proc = subprocess.run(cmd, input=_PROBE, capture_output=True, timeout=16)
         if proc.returncode:
@@ -184,6 +196,7 @@ def _platform_gap(p):
 def _describe(p):
     notes = [_platform_gap(p) or "Ubuntu 24.04 ARM64、64 KiB 页"]
     notes.append("缺少或不可执行 " + "、".join(p["missing"]) if p["missing"] else "预检工具齐全")
+    notes.append("采集身份 root" if p.get("root") is True else "未确认 root，序列号、SDR、SMART 和内核日志可能受限")
     libs = p.get("missing_libs")
     if not isinstance(libs, list) or not all(isinstance(v, str) for v in libs):
         notes.append("未取得运行库信息")
@@ -204,7 +217,9 @@ def check_tools(hosts):
     n = len(hosts)
     print(f"可运行采集程序 {ready}/{n}，预检工具齐全 {complete}/{n}")
     print(f"Ubuntu 24.04 ARM64 和 64 KiB 页符合要求 {platform}/{n}，找到 CUDA 和 NCCL 运行库 {libraries}/{n}")
-    if min(complete, platform, libraries) < n:
+    privileged = sum(not err and p.get("root") is True for p, err in results)
+    print(f"已确认 root 采集权限 {privileged}/{n}")
+    if min(complete, platform, libraries, privileged) < n:
         print("已获准时，可继续只读清点可访问的托盘。具体缺项和原因见采集报告。")
     return 0 if ready == n and all("arch" not in p or not _platform_gap(p) for p, _ in results) else 1
 
