@@ -3,6 +3,7 @@ import contextlib
 import ctypes as c
 import io
 import json
+import math
 import os
 import unittest
 import uuid
@@ -101,21 +102,46 @@ class TestTiny(unittest.TestCase):
                 tiny._check(rc, Mock(__name__=function), ())
             self.assertEqual(getattr(error.exception, "scope", None), scope)
 
+    def matrix_result(self, out, ptr, size):
+        self.assertEqual(size, 3 * 64 * 64 * 4)
+        self.assertEqual(out[:4096], list(range(1, 4097)))
+        self.assertEqual(out[4096:4099], [-33, -32, -31])
+        self.assertTrue(all(math.isnan(x) for x in out[8192:]))
+        rows = [out[i:i+64] for i in range(0, 4096, 64)]
+        cols = list(zip(*(out[i:i+64] for i in range(4096, 8192, 64))))
+        out[8192:] = [sum(x*y for x, y in zip(row, col)) for row in rows for col in cols]
+
     def test_matrix_exactly_one_launch(self):
-        def respond(out, ptr, size):
-            self.assertEqual(size, 48)
-            self.assertEqual(list(out[:8]), list(range(1, 9)))
-            out[8:] = [19, 22, 43, 50]
-        self.cuda.cuMemcpyDtoH_v2.side_effect = respond
-        self.invoke(["matrix", IDS[0]], 0)
+        self.cuda.cuMemcpyDtoH_v2.side_effect = self.matrix_result
+        result = self.invoke(["matrix", IDS[0]], 0)
+        self.assertEqual(result["expected"], {"shape": [64, 64], "checked": 4096, "mismatches": 0})
+        self.assertEqual(result["observed"], result["expected"])
+        self.cuda.cuMemcpyHtoD_v2.assert_called_once()
+        self.cuda.cuMemcpyDtoH_v2.assert_called_once()
         self.cuda.cuLaunchKernel.assert_called_once()
-        self.assertEqual(self.cuda.cuLaunchKernel.call_args.args[1:8], (1, 1, 1, 4, 1, 1, 0))
+        self.assertEqual(self.cuda.cuLaunchKernel.call_args.args[1:8], (64, 1, 1, 64, 1, 1, 0))
         self.cuda.cuMemFree_v2.assert_called_once()
         self.cuda.cuDevicePrimaryCtxRelease_v2.assert_called_once()
         self.nccl.ncclCommInitAll.assert_not_called()
 
     def test_matrix_rejects_numerical_error(self):
-        self.invoke(["matrix", IDS[0]], 1)
+        def corrupt(out, ptr, size):
+            self.matrix_result(out, ptr, size)
+            out[8192 + 37 * 64 + 51] += 1
+            out[-1] = math.inf
+        self.cuda.cuMemcpyDtoH_v2.side_effect = corrupt
+        observed = self.invoke(["matrix", IDS[0]], 1)["observed"]
+        self.assertEqual(observed["checked"], 4096)
+        self.assertEqual(observed["mismatches"], 2)
+        first = observed["first_mismatch"]
+        self.assertEqual((first["row"], first["col"]), (37, 51))
+        self.assertEqual(first["observed"], first["expected"] + 1)
+        self.cuda.cuLaunchKernel.assert_called_once()
+
+    def test_unwritten_matrix_rejected(self):
+        observed = self.invoke(["matrix", IDS[0]], 1)["observed"]
+        self.assertEqual(observed["mismatches"], 4096)
+        self.assertIsNone(observed["first_mismatch"]["observed"])
         self.cuda.cuLaunchKernel.assert_called_once()
 
     def test_collective(self):
