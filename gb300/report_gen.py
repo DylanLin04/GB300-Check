@@ -3,6 +3,7 @@ import csv
 import html
 import re
 from collections import Counter, defaultdict
+from dataclasses import dataclass, field
 from pathlib import Path
 
 from . import specs
@@ -14,6 +15,12 @@ MEMORY = {"memory/node0", "memory/node1"}
 GPUS = {f"GPU{i}" for i in range(4)}
 NVME = re.compile(r"nvme/nvme(?:0|[1-9][0-9]*)n[1-9][0-9]*")
 ICMP = re.compile(r"icmp/(?!coverage$|lo$)[a-zA-Z0-9_][a-zA-Z0-9_.-]{0,14}")
+PAIR_TYPES = {
+    "02_comm_nvlink": ("cross_gpu/", "跨托盘 GPU", 4, "张卡", "cuda_fabric"),
+    "08_network": ("rdma/", "RDMA", 6, "个端口", "rdma_rc"),
+}
+RDMA_PORT = re.compile(r"mlx5_[0-9]+:[1-9][0-9]*")
+PARTNER = {tray: TRAYS[i ^ 1] for i, tray in enumerate(TRAYS)}
 SKIP_REASONS = {"unsupported": "不支持", "missing_tool": "缺少工具", "permission": "权限不足",
                 "prerequisite": "前置条件未满足"}
 RETEST_KINDS = {"SKIP": "未执行", "UNKNOWN": "证据不足", "FAIL": "未通过", "WARN": "告警"}
@@ -54,8 +61,19 @@ def skip_summary(rows):
     return f"{items}。{impact}请在第 1 节 SKIP 中按托盘和部件核对原因及原始记录。"
 
 
+def _pair_row(row):
+    return row["section"] == "function" and row["device"].startswith(("cross_gpu/", "rdma/"))
+
+
 def _reason(row):
     note = row.get("summary") or (row.get("details") or {}).get("skip_note") or ""
+    if _pair_row(row):
+        d = row.get("details") or {}
+        peer = d.get("peer_tray")
+        if peer in TRAYS:
+            device = d.get("peer_device") or ""
+            where = f"对端 {peer} {device}".rstrip()
+            note = f"{where}，{note or '未注明原因，请核对证据文件'}"
     label = _skip_label(row)
     if label and label not in note:
         return f"{label}（{note}）" if note else label
@@ -88,6 +106,13 @@ def _advice(row, kind):
         return "本次未安排，需要时按托盘和模块补测"
     if kind == "选装":
         return "按需核对，不影响总评"
+    if _pair_row(row) and row["tray"] in PARTNER:
+        trays = ",".join(sorted([row["tray"], PARTNER[row["tray"]]]))
+        module = specs.row_module(row)[:2]
+        note = {"missing_tool": "补齐两端所需软件", "permission": "核对两端设备访问权限",
+                "unsupported": "核对两端驱动和硬件支持情况"}.get(str((row.get("details") or {}).get("skip_reason")))
+        note = note or ("核对两端 GPU、Fabric 和 IMEX" if module == "02" else "核对两端 RDMA 端口与链路")
+        return f"{note}，确认两端操作已结束后执行 bash run_gb300.sh --run {module} --trays {trays}"
     if _status(row) == "FAIL":
         return "先核对异常部件和原始记录，处理后再复核"
     if _status(row) == "WARN":
@@ -192,7 +217,82 @@ def _function_devices(rows):
     return items, disks, ports
 
 
-def _coverage(doc, hosts, grouped, modules):
+@dataclass
+class PairStats:
+    label: str
+    per_tray: int
+    unit: str
+    seen: Counter = field(default_factory=Counter)
+    passed: Counter = field(default_factory=Counter)
+    gaps: dict = field(default_factory=dict)
+
+    def summary(self):
+        passed = sum(self.passed.values())
+        total = len(TRAYS) * self.per_tray
+        return (f"{self.label} 传输通过 {passed // 2}/{total // 2} 对"
+                f"（{passed}/{total} {self.unit}）")
+
+    def fraction(self, tray):
+        return f"{self.passed[tray]}/{self.per_tray}" if self.seen[tray] else None
+
+
+def pair_stats(doc):
+    """Cross-check two endpoints before crediting a transfer, including on report replay."""
+    if doc.get("pair_checks") is not True or doc.get("scope") != "rack" or doc.get("active") is not True:
+        return {}
+    targets = doc.get("selected_trays") or TRAYS
+    stats = {}
+    for key, (prefix, label, total, unit, transport) in PAIR_TYPES.items():
+        if key not in doc.get("modules", specs.MODULE_META):
+            continue
+        check = stats[key] = PairStats(label, total, unit)
+        endpoints, reported, pairs = Counter(), Counter(), defaultdict(list)
+        for row in doc.get("rows", []):
+            if row["section"] != "function" or not row["device"].startswith(prefix) or row["tray"] not in targets:
+                continue
+            tray, device = row["tray"], row["device"][len(prefix):]
+            check.seen[tray] += 1
+            endpoints[tray, device] += 1
+            if _status(row) == "PASS":
+                reported[tray] += 1
+            d = row.get("details") or {}
+            ident = d.get("pair_id")
+            if isinstance(ident, str) and ident.strip():
+                pairs[ident].append((tray, device, _status(row), d))
+
+        # Bad or duplicate entries never suppress an unrelated pair on the same tray.
+        devices = {(tray, dev) for tray, dev in endpoints
+                   if (dev in GPUS if prefix == "cross_gpu/" else RDMA_PORT.fullmatch(dev))}
+        counts = Counter(tray for tray, _ in devices)
+
+        def valid(end, peer):
+            tray, device, state, d = end
+            return (state == "PASS" and endpoints[tray, device] == 1 and counts[tray] <= total
+                    and (tray, device) in devices
+                    and PARTNER.get(tray) == peer[0] == d.get("peer_tray") and d.get("peer_device") == peer[1]
+                    and d.get("transport") == transport and type(d.get("role")) is int and d["role"] in (0, 1)
+                    and type(d.get("bytes")) is int and d["bytes"] == 4096 and d.get("verified") is True)
+
+        for pair in pairs.values():
+            if len(pair) != 2:
+                continue
+            a, b = pair
+            if valid(a, b) and valid(b, a) and a[3]["role"] != b[3]["role"]:
+                check.passed.update([a[0], b[0]])
+        for tray in targets:
+            if check.seen[tray] != total:
+                check.gaps[tray] = f"{tray} {label} 传输记录 {check.seen[tray]}/{total}，请核对端点数量。"
+            elif reported[tray] != check.passed[tray]:
+                check.gaps[tray] = f"{tray} {label} 传输的两端记录不完整、重复或不一致，请核对设备和校验结果。"
+    return stats
+
+
+def pair_progress(doc):
+    """Keep console and report totals consistent with the same whole-rack targets."""
+    return "，".join(check.summary() for check in pair_stats(doc).values())
+
+
+def _coverage(doc, hosts, grouped, modules, pairs):
     selected = set(doc.get("modules", specs.MODULE_META))
     if selected != set(specs.MODULE_META):
         omitted = "、".join(key for key in specs.MODULE_META if key not in selected)
@@ -237,6 +337,9 @@ def _coverage(doc, hosts, grouped, modules):
                 missing.append(f"ICMP {len(ports)}/6")
             if missing:
                 yield tray, "单次功能", f"{tray} 功能覆盖不完整 " + "、".join(missing) + "。"
+    for key, check in pairs.items():
+        for tray, note in check.gaps.items():
+            yield tray, key, note
     missing = [m[0] for m in modules if m[0] in selected and m[2] == "NOT_RUN"]
     if missing:
         keys = "、".join(missing)
@@ -359,19 +462,19 @@ def output_names(folder):
             for ext in exts]
 
 
-def module_status(rows):
+def module_status(rows, gap=False):
     """Status of recorded checks in one module. Whole-rack coverage is checked separately."""
     required = {_status(r) for r in rows if not _optional(r)}
     if not required:
         return "NOT_RUN"
     if "FAIL" in required:
         return "FAIL"
-    if required & {"UNKNOWN", "SKIP"}:
+    if gap or required & {"UNKNOWN", "SKIP"}:
         return "INCOMPLETE"
     return "WARN" if "WARN" in required else "PASS"
 
 
-def _module_overview(doc, tag):
+def _module_overview(doc, tag, pairs):
     selected = set(doc.get("modules", specs.MODULE_META))
     groups = defaultdict(list)
     for r in doc.get("rows", []):
@@ -380,7 +483,8 @@ def _module_overview(doc, tag):
         rows = groups[key] if key in selected else []
         counts = Counter(_status(r) for r in rows if not _optional(r))
         location = f"{specs.module_dir_prefix(key)}_{tag}" if key in selected else None
-        yield (key, specs.module_title(key), module_status(rows),
+        gap = key in pairs and bool(pairs[key].gaps)
+        yield (key, specs.module_title(key), module_status(rows, gap),
                " / ".join(str(counts[k]) for k in ("PASS", "FAIL", "WARN", "UNKNOWN", "SKIP")),
                sum(_optional(r) for r in rows), location)
 
@@ -423,8 +527,9 @@ def write_report(path, doc):
     if any((path / name).is_symlink() for name in names):
         raise ValueError("禁止通过符号链接生成报告")
     tag = path.name.removeprefix("session_")
-    modules = list(_module_overview(doc, tag))
-    coverage = list(_coverage(doc, hosts, grouped, modules))
+    pairs = pair_stats(doc)
+    modules = list(_module_overview(doc, tag, pairs))
+    coverage = list(_coverage(doc, hosts, grouped, modules, pairs))
     verdict, gaps = _conclusion(doc, counts, coverage)
     checklist = _write_retest(path / names[5], doc, addresses, coverage)
     executed = sum(m[2] != "NOT_RUN" for m in modules)
@@ -440,6 +545,9 @@ def write_report(path, doc):
         totals = _gpu_totals(doc, grouped)
         if totals:
             lines += [f"**整柜功能通过数**　{totals}。分母为整柜目标，跳过和未选中的位置不计入通过数。", ""]
+    if pairs:
+        totals = "，".join(check.summary() for check in pairs.values())
+        lines += [f"**跨托盘传输通过数**　{totals}。每对只计一次，分母为整柜目标。", ""]
     if doc.get("selected_trays"):
         lines += ["**本次单次功能范围**　" + "、".join(_md(t) for t in doc["selected_trays"])
                   + "。整柜数量仍按 18 台核对。", ""]
@@ -449,7 +557,7 @@ def write_report(path, doc):
                   "同一缺项可能同时有原始记录和覆盖说明。", ""]
         if scope == "rack" and doc.get("active") is True:
             lines += ["补测时按“模块”开头的两位编号和“托盘”选择范围。"
-                      "网口通断检查需同时选择相邻的配对托盘。脚本不会自动补测。", ""]
+                      "跨托盘检查需同时选择相邻的配对托盘。脚本不会自动补测。", ""]
     skipped = skip_summary(rows)
     if skipped:
         lines += ["**已分类的跳过原因**　" + skipped, ""]
@@ -488,6 +596,16 @@ def write_report(path, doc):
                       "NCCL 只检查同一托盘内的 4 张卡，ICMP 只检查对应网口的 IP 可达性。", ""]
             _table(lines, ("托盘", "处理器", "内存页", "GPU", "NCCL", "读盘", "ICMP"),
                    ((t, *_functional_summary(grouped.get(t, []))) for t in trays))
+    if pairs:
+        lines += ["### 跨托盘单次传输", "",
+                  "相邻托盘配对，GPU 通过 CUDA Fabric 复制数据，RDMA 端口通过 RC 收发数据。"
+                  "每对设备只传一次 4 KiB。两端记录相符且数据校验通过才计入通过数。"
+                  "下表按本端设备计数，同一对的两端各记一次。“—”表示没有记录。", ""]
+        headers = ["托盘", "配对托盘"] + [check.label + " 传输" for check in pairs.values()]
+        _table(lines, headers, ((t, PARTNER[t], *(check.fraction(t) for check in pairs.values()))
+                                for t in doc.get("selected_trays") or TRAYS))
+        lines += ["查看模块目录的 `check_details.csv`，按托盘和部件核对两端记录。"
+                  "单次传输只能验证配对设备之间的数据传输，不能据此判断其他路径或带宽。", ""]
     if scope == "management" and not any(r["section"] == "redfish" for r in rows):
         lines += ["本次依据机柜管理快照核对配置。请在第 4 节核对设备和告警，"
                   "缺少型号或序列号时，从对应设备的管理接口核实。", ""]
