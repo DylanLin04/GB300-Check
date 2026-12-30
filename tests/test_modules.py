@@ -262,3 +262,165 @@ class HostModules(unittest.TestCase):
                     path.return_value.__truediv__.assert_not_called()
                 else:
                     path.return_value.glob.assert_not_called()
+
+
+class ScopedPermissions(unittest.TestCase):
+    """Exercise the active path without accessing a device, network or sudo binary."""
+    def setUp(self):
+        stack = ExitStack()
+        self.addCleanup(stack.close)
+        stack.enter_context(patch("subprocess.Popen", side_effect=AssertionError("禁止访问真实设备")))
+        stack.enter_context(patch.object(Context, "read", return_value="boot-01"))
+        self.ctx = Context("T01", "tray01", ["tray01"])
+        self.ctx.allow_sudo = True
+        self.ctx.sudo = Mock()
+        self.disks = [{"device": f"nvme{i}n1"} for i in range(3)]
+        self.ports = [{"interface": f"p{i}"} for i in range(6)]
+        self.peer = dict(src="10.0.0.1", dst="10.0.0.2", automatic=True)
+        self.complete = self.proc(0, b"1+0 records in\n1+0 records out\n4096 bytes copied\n")
+        self.denied = self.proc(1, b"sudo: a password is required")
+        self.no_socket = self.proc(2, b"ping: socket: Operation not permitted")
+        self.no_ip = self.proc(1, b"Cannot open netlink socket: Permission denied")
+        self.addr = self.proc(0, out=b'[{"ifname":"p0","addr_info":[{"local":"10.0.0.1"}]}]')
+        self.route = self.proc(0, out=b'[{"dev":"p0"}]')
+        self.command = stack.enter_context(patch.object(modules, "_bounded"))
+
+    @staticmethod
+    def proc(rc, err=b"", out=b""):
+        return subprocess.CompletedProcess([], rc, out, err)
+
+    def mock_block(self):
+        stack = ExitStack()
+        self.addCleanup(stack.close)
+        self.info = SimpleNamespace(st_mode=modules.stat.S_IFBLK, st_rdev=modules.os.makedev(8, 1))
+        stack.enter_context(patch.object(modules.os, "lstat", return_value=self.info))
+        self.sysfs = stack.enter_context(patch.object(modules.Path, "read_text", return_value="8:1\n"))
+
+    def plan(self, name):
+        plan = dict(authorized=True, boot="boot-01", facts={"disks": self.disks, "ports": self.ports},
+                    peers={"p0": self.peer}, modules=[name])
+        return power.run(self.ctx, modules, "", plan)
+
+    def test_storage_retry_reads_only_the_denied_device_and_never_records_content(self):
+        self.mock_block()
+        self.command.side_effect = [self.proc(0), self.proc(5), self.proc(4)]
+        self.complete.stdout = b"never log me"
+        self.ctx.sudo.return_value = self.complete
+        result = self.plan("07_storage")
+        self.assertEqual([row["status"] for row in result["rows"]], ["PASS", "PASS", "FAIL"])
+        self.assertIn("sudo", result["rows"][1]["summary"])
+        self.assertNotIn("never log me", json.dumps(result))
+        self.ctx.sudo.assert_called_once()
+        argv, timeout = self.ctx.sudo.call_args.args
+        self.assertEqual(argv, ["/usr/bin/dd", "if=/dev/nvme1n1", "of=/dev/null", "bs=4096",
+                                "count=1", "iflag=direct,nofollow,nonblock"])
+        self.assertTrue(0 < timeout <= 2)
+
+    def test_denied_read_is_not_a_skip_and_short_reads_cannot_pass(self):
+        self.mock_block()
+        self.command.return_value = self.proc(5)
+        self.ctx.sudo.side_effect = [self.denied, self.proc(0, b"0+1 records in\n0+1 records out\n8 bytes copied"),
+                                     self.proc(0, b"1+0 records in\n1+0 records out")]
+        result = self.plan("07_storage")
+        self.assertEqual([row["status"] for row in result["rows"]], ["UNKNOWN", "FAIL", "UNKNOWN"])
+        self.assertEqual(result["rows"][0]["details"]["skip_reason"], "permission")
+        self.assertIn("sudo", result["rows"][0]["summary"])
+        self.assertEqual(self.ctx.sudo.call_count, 3)
+
+    def test_no_retry_for_unverified_node_bad_path_or_exhausted_budget(self):
+        self.mock_block()
+        self.command.return_value = self.proc(5)
+        self.info.st_mode = modules.stat.S_IFLNK
+        self.assertEqual(modules._read_disk("nvme0n1", float("inf"), self.ctx.sudo)[0], "INCOMPLETE")
+        self.info.st_mode = modules.stat.S_IFBLK
+        self.sysfs.return_value = "8:3"
+        self.assertEqual(modules._read_disk("nvme0n1", float("inf"), self.ctx.sudo)[0], "INCOMPLETE")
+        self.sysfs.return_value = "8:1"
+        for name in ("nvme0n1p1", "nvme0n1 of=/dev/other", "/dev/../nvme0n1"):
+            self.assertEqual(modules._read_disk(name, float("inf"), self.ctx.sudo)[0], "SKIP")
+        with self.assertRaises(subprocess.TimeoutExpired):
+            modules._read_disk("nvme0n1", 0, self.ctx.sudo)
+        self.ctx.sudo.assert_not_called()
+
+    def test_network_retries_only_the_verified_commands(self):
+        self.command.side_effect = [PermissionError(), self.no_ip, self.no_socket]
+        self.ctx.sudo.side_effect = [self.addr, self.route, self.proc(0)]
+        result = self.plan("08_network")
+        self.assertEqual(result["rows"][0]["status"], "PASS")
+        self.assertIn("sudo", result["rows"][0]["summary"])
+        self.assertEqual([call.args[0] for call in self.ctx.sudo.call_args_list], [
+            ["/usr/bin/ip", "-j", "addr", "show"],
+            ["/usr/bin/ip", "-j", "route", "get", "10.0.0.2", "from", "10.0.0.1"],
+            ["/usr/bin/ping", "-n", "-I", "p0", "-I", "10.0.0.1", "-c", "1",
+             "-W", "1", "-w", "1", "10.0.0.2"]])
+
+    def test_never_resend_an_unanswered_ping_or_an_ambiguous_failure(self):
+        for result, state in ((self.proc(1), "FAIL"), (self.proc(2, b"ping: sendmsg: Operation not permitted"), "ERROR"),
+                              (self.proc(0), "PASS")):
+            with self.subTest(state=state):
+                self.command.side_effect = [self.addr, self.route, result]
+                self.assertEqual(modules._ping("p0", self.peer, float("inf"), self.ctx.sudo)[0], state)
+                self.ctx.sudo.assert_not_called()
+
+    def test_ping_sudo_denial_is_not_misreported_as_a_network_fault(self):
+        self.command.side_effect = [self.addr, self.route, self.no_socket]
+        self.ctx.sudo.return_value = self.denied
+        row = self.plan("08_network")["rows"][0]
+        self.assertEqual(row["status"], "UNKNOWN")
+        self.assertEqual(row["details"]["skip_reason"], "permission")
+        self.assertIn("sudo", row["summary"])
+
+    def test_wrong_route_blocks_ping_after_ip_retry(self):
+        self.command.side_effect = [self.no_ip, self.no_ip]
+        self.ctx.sudo.side_effect = [self.addr, self.proc(0, out=b'[{"dev":"p0","gateway":"10.0.0.3"}]')]
+        self.assertEqual(modules._ping("p0", self.peer, float("inf"), self.ctx.sudo)[0], "INCOMPLETE")
+        self.assertEqual(self.command.call_count, 2)
+        self.assertEqual(self.ctx.sudo.call_count, 2)
+
+    def test_protected_identity_must_match_before_reading(self):
+        self.mock_block()
+        self.sysfs.side_effect = PermissionError()
+        self.command.return_value = self.proc(5)
+        self.ctx.sudo.side_effect = [self.proc(0, out=b"8:1\n"), self.complete,
+                                     self.proc(0, out=b"8:2\n"), self.denied]
+        result = self.plan("07_storage")
+        self.assertEqual([row["status"] for row in result["rows"]], ["PASS", "UNKNOWN", "UNKNOWN"])
+        self.assertEqual(result["rows"][2]["details"]["skip_reason"], "permission")
+        commands = [call.args[0] for call in self.ctx.sudo.call_args_list]
+        self.assertEqual(commands[0], ["/usr/bin/cat", "/sys/class/block/nvme0n1/dev"])
+        self.assertEqual([cmd[0] for cmd in commands], ["/usr/bin/cat", "/usr/bin/dd", "/usr/bin/cat", "/usr/bin/cat"])
+
+    def test_sudo_diagnostics_do_not_hide_real_errors(self):
+        self.mock_block()
+        self.command.return_value = self.proc(5)
+        warning = b"sudo: unable to resolve host tray01\n"
+        self.ctx.sudo.side_effect = [self.proc(1, warning + b"dd: error reading: Input/output error"),
+                                     self.proc(1, b"Sorry, user account is not allowed to execute dd"),
+                                     self.proc(0, warning + self.complete.stderr)]
+        result = self.plan("07_storage")
+        self.assertEqual([row["status"] for row in result["rows"]], ["FAIL", "UNKNOWN", "PASS"])
+        self.assertEqual(result["rows"][1]["details"]["skip_reason"], "permission")
+        self.command.side_effect = [self.addr, self.route, self.no_socket]
+        self.ctx.sudo.side_effect = [self.proc(1, warning, out=b"1 packets transmitted, 0 received")]
+        self.assertEqual(self.plan("08_network")["rows"][0]["status"], "FAIL")
+
+    def test_active_retries_use_the_real_context_allowlist(self):
+        self.mock_block()
+        del self.ctx.sudo
+        self.ctx.secret = b"synthetic-stdin-only"
+        self.command.side_effect = [self.proc(5), self.proc(0), self.proc(0), self.no_ip, self.no_ip, self.no_socket]
+        self.sysfs.side_effect = PermissionError()
+        replies = [self.proc(0, out=b"8:1"), self.denied, self.complete, self.addr, self.route, self.proc(0)]
+        with patch.object(subprocess, "run", side_effect=replies) as call:
+            disks = self.plan("07_storage")
+            self.assertEqual([row["status"] for row in disks["rows"]], ["PASS"] * 3)
+            self.ctx = Context("T01", "tray01", ["tray01"])
+            self.ctx.allow_sudo = True
+            network = self.plan("08_network")
+            self.assertEqual(network["rows"][0]["status"], "PASS")
+        self.assertEqual(call.call_count, 6)
+        self.assertEqual(call.call_args_list[2].kwargs["input"], b"synthetic-stdin-only\n")
+        for command in call.call_args_list:
+            self.assertEqual(command.args[0][0], "/usr/bin/sudo")
+            self.assertNotIn("synthetic-stdin-only", str(command.args))
+        self.assertNotIn("synthetic-stdin-only", json.dumps([disks, network]))
