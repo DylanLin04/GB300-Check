@@ -10,7 +10,7 @@ import re
 import shlex
 import sys
 
-from . import disks, pairs, snapshot as exports
+from . import cabinet, disks, pairs, targets, snapshot as exports
 from . import deploy, media, power, preflight, rack as management, redfish, report_gen, session, specs
 from .worker import Context, stamp
 
@@ -51,7 +51,7 @@ def parse(argv):
         formatter_class=argparse.RawTextHelpFormatter,
         description="""GB300 NVL72 整柜配置检查与单次功能验证
 
-用普通账号登录第一台计算托盘 T01。只需在 configs/hosts.txt 按顺序填 T01 到 T18 的管理地址。
+用普通账号登录第一台计算托盘 T01。在 configs/hosts.txt 填托盘地址，在 configs/management.txt 填独立设备管理地址。
   bash run_gb300.sh --prepare           联网电脑下载 ARM64 软件，制作离线包
   bash run_gb300.sh --deploy            T01 预检 18 台主机，不安装软件
   bash run_gb300.sh --start             整柜清点、逐台功能验证、跨托盘传输及报告
@@ -75,6 +75,7 @@ def parse(argv):
     mode.add_argument("--start", action="store_true", help="整柜清点、逐台功能验证和跨托盘单次传输")
     mode.add_argument("--run", type=normalize_ids, metavar="00,03", help="整柜清点后按编号补测，多个编号用英文逗号分隔")
     mode.add_argument("module", nargs="?", type=normalize_ids, metavar="ID", help="按编号选择模块，例如 bash run_gb300.sh 02")
+    mode.add_argument("--rack-status", action="store_true", help="只读补查交换托盘、ASIC、带外交换机、BF3 和供电，不运行计算或传输")
     mode.add_argument("--management", action="store_true", help=argparse.SUPPRESS)
     mode.add_argument("--local", action="store_true", help=argparse.SUPPRESS)
     mode.add_argument("--rack", action="store_true", help=argparse.SUPPRESS)
@@ -101,6 +102,12 @@ def parse(argv):
         config.add_argument(option, action="store_true", help=argparse.SUPPRESS)
     config.add_argument("--trays", type=tray_ids, metavar="T01,T03", help="只给指定托盘做功能验证，也可写 T01-T17")
     a = p.parse_args(argv)
+    if a.rack_status:
+        if any((a.hosts, a.redfish, a.ca_file, a.snapshot, a.site, a.export_bmc, a.check_only, a.install_tools,
+                a.plan_tools, a.powered_safe, a.functional, a.attended, a.trays)):
+            p.error("--rack-status 只可搭配 --output")
+        a.management, a.automatic, a.modules = True, False, list(cabinet.MODULES)
+        return a
     a.automatic = bool((a.start or a.run or a.module) and not (a.powered_safe or a.functional or a.attended))
     if a.trays and not (a.automatic or a.functional):
         p.error("--trays 请与 --start 或 --run 一起使用")
@@ -125,7 +132,7 @@ def parse(argv):
         p.error("预检不执行功能验证或带外查询")
     if a.automatic:
         if a.site or a.snapshot or a.redfish:
-            p.error("整柜检查只需托盘地址。单独核对已有管理记录请用 --management")
+            p.error("整柜检查使用 hosts.txt 和 management.txt。单独核对已有管理记录请用 --management")
         a.rack = True
         a.functional = bool(power.ACTIVE_MODULES.intersection(a.modules))
         if a.trays and not a.functional:
@@ -314,6 +321,10 @@ def _skip(tray, note, modules=None, *, status="SKIP", reason=None):
 
 def _active(trays, rack, snapshot, site, folder, args, offline=()):
     stop = ""
+    if args.automatic and any(r["section"] == "management" and r["status"] == "FAIL"
+                              and r["device"] in ("psu", "power", "W") for r in rack.rows):
+        stop = "供电管理接口报告故障，保留只读结果，跳过主动验证"
+        print(stop, flush=True)
     eligible = set()
     duplicates = preflight.duplicate_ips(trays) if args.automatic else set()
     if duplicates:
@@ -462,9 +473,7 @@ def collect(args):
     rack = Context("RACK", "", hosts)
     rack.initial_time = datetime.now(timezone.utc)
     rack.raw.update(management=snapshot, baseline=site, specs=specs.load_specs())
-    if args.automatic:
-        management.host_scope(rack)
-    else:
+    if not args.automatic and not args.rack_status:
         management.collect(rack, snapshot, site)
     trays = []
     # Independent management exports never stand in for the tray probes. If an
@@ -479,6 +488,8 @@ def collect(args):
         note = "已有管理数据报告异常或禁止运行，未访问计算托盘" if args.automatic else "未确认运行许可、联锁状态或供电与设备健康，未访问计算托盘"
         print(note, flush=True)
         rack.add("function", "主动检查", "SKIP", note)
+    elif args.rack_status:
+        cabinet.collect(rack, cabinet.prepare(REPO_ROOT / "configs", args.modules), args.modules, [])
     elif args.management:
         if args.redfish:
             print("只读查询 18 个 BMC，不登录计算托盘。请在本终端输入只读账号。", flush=True)
@@ -496,6 +507,8 @@ def collect(args):
         else:
             print("从 T01 清点 18 台主机。", "清点后按托盘顺序做单次功能验证。"
                   if args.functional else "本次仅采集信息。", flush=True)
+        full_scope = not args.trays or set(args.trays) == set(preflight.TRAYS)
+        prepared = cabinet.prepare(args.hosts.parent, args.modules) if args.automatic and full_scope else None
         offline = _maintenance(args, hosts, snapshot, rack)
         if args.trays:
             rack.raw["selection"] = {"trays": args.trays, "off": offline}
@@ -538,6 +551,8 @@ def collect(args):
             state = "UNKNOWN" if not own or not remote else "PASS" if own == remote else "FAIL"
             rack.add("rack", "T01", state, {"PASS": "主控与首行相符", "FAIL": "主控与首行启动标识不符",
                                             "UNKNOWN": "缺少启动标识，无法确认主控为 T01"}[state])
+        if prepared:
+            cabinet.collect(rack, prepared, args.modules, trays)
         _active(trays, rack, snapshot, site, folder, args, offline)
         if args.rack:
             rack_progress(trays, args.functional)
@@ -549,6 +564,8 @@ def collect(args):
     if args.automatic and args.functional and set(args.modules).intersection(pairs.MODES):
         doc["pair_checks"] = True
         print(report_gen.pair_progress(doc), flush=True)
+    for item in report_gen.cabinet_summary(doc):
+        print("独立设备", item["status"], item["summary"], flush=True)
     status = session.finalize(folder, doc)
     show_result(folder, status)
     if args.export_bmc:
@@ -593,6 +610,7 @@ def check(args):
         print("请先填写 configs/hosts.txt，一行一个管理地址，按 T01 到 T18 排列。")
         return 1
     print(f"托盘清单 {len(hosts)}/18，第一台 T01 {hosts[0]}，最后一台 T18 {hosts[-1]}")
+    targets.preview(args.hosts.parent)
     if args.check_only:
         print("仅核对本地文件，未连接托盘。")
         return 0
