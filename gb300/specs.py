@@ -9,12 +9,12 @@ SPECS_JSON_PATH = REPO_ROOT / "configs" / "gb300_theoretical_specs.json"
 MODULE_META = {
     "00_env": dict(dir_prefix="00_env_inventory", title="软硬件清点与版本记录", focus="设备身份、软件及版本"),
     "01_gpu": dict(dir_prefix="01_gpu_compute_hbm", title="GPU 与 HBM", focus="逐卡状态与单次矩阵校验"),
-    "02_comm_nvlink": dict(dir_prefix="02_nvlink_collective", title="NVLink 与集合通信", focus="NVLink、Fabric、IMEX、托盘内 NCCL 与跨托盘 GPU 传输"),
-    "03_power": dict(dir_prefix="03_power_telemetry", title="供电与传感器", focus="托盘传感器、BMC 事件与供电告警"),
+    "02_comm_nvlink": dict(dir_prefix="02_nvlink_collective", title="NVLink 与集合通信", focus="NVSwitch、ASIC、NVLink、Fabric、IMEX、NCCL 和跨托盘 GPU 传输"),
+    "03_power": dict(dir_prefix="03_power_telemetry", title="供电与传感器", focus="传感器、BMC 事件、整流模块、输入功率和双路供电"),
     "05_cpu": dict(dir_prefix="05_cpu_compute", title="Grace CPU", focus="处理器型号、核数与逐核校验"),
     "06_memory": dict(dir_prefix="06_memory_check", title="LPDDR5X 主存", focus="主存容量、EDAC、NUMA 单页校验"),
     "07_storage": dict(dir_prefix="07_nvme_storage", title="NVMe 存储", focus="盘位、SMART 与单次只读"),
-    "08_network": dict(dir_prefix="08_external_network_rdma", title="CX-8 与 BF3 外部网络", focus="链路、端口映射、IP 通断与 RDMA 传输"),
+    "08_network": dict(dir_prefix="08_external_network_rdma", title="CX-8 与 BF3 外部网络", focus="OOB 交换机、BF3 内部状态、端口链路、IP 通断与 RDMA 传输"),
 }
 
 
@@ -40,11 +40,11 @@ def row_module(row):
             if device.startswith(prefix):
                 return key
     if section == "management":
-        if device.startswith(("power", "psu", "rack_w", "interlocks", "manual/redundancy")):
+        if device in ("W", "A", "B") or device.startswith(("PS", "power", "psu", "rack_w", "interlocks", "manual/redundancy")):
             return "03_power"
-        if device.startswith("nvlink"):
+        if device.startswith(("NV", "nvlink")):
             return "02_comm_nvlink"
-        if device.startswith(("bf3", "oob")):
+        if device.startswith(("BF", "OOB", "bf3", "oob")):
             return "08_network"
     if section == "bmc" and device in ("SDR", "SEL"):
         return "03_power"
