@@ -282,5 +282,8 @@ def _network(ctx):
 
 
 def collect(ctx):
-    _storage(ctx)
-    _network(ctx)
+    for section, read in (("disk", _storage), ("network", _network)):
+        try:
+            read(ctx)
+        except (OSError, ValueError, TypeError, IndexError, KeyError, RecursionError) as exc:
+            ctx.add(section, "collector", "UNKNOWN", f"采集或解析不完整，{type(exc).__name__}", {}, [])
