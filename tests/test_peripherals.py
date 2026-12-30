@@ -41,7 +41,7 @@ class Tray:
             self.files[f"/sys/class/net/net{i}/device/uevent"] = uevent
             base = f"/sys/class/infiniband/{dev}/"
             for name, value in {"fw_ver": "2.2", "device/uevent": uevent, "ports/1/state": "4: ACTIVE",
-                                "ports/1/phys_state": "5: LinkUp",
+                                "ports/1/phys_state": "5: LinkUp", "ports/1/link_layer": "Ethernet",
                                 "ports/1/rate": "800 Gb/sec (4X XDR)" if i < 4 else "200 Gb/sec",
                                 "ports/1/counters/link_downed": "0", "ports/1/counters/port_rcv_errors": "0",
                                 "ports/1/counters/port_xmit_discards": "0"}.items():
@@ -133,3 +133,107 @@ class PeripheralTest(unittest.TestCase):
         peripherals.collect(tray)
         for section in ("disk", "network"):
             self.assertEqual(tray.rows[section, "inventory"][0], "UNKNOWN")
+
+    def test_native_ib_and_ipoib_use_rdma_counters_without_ethernet_fec(self):
+        tray = Tray()
+        for i in range(4):
+            path = f"/sys/class/infiniband/mlx5_{i}/ports/1/"
+            tray.files[path + "link_layer"] = "InfiniBand"
+            tray.files[path + "counters/symbol_error"] = "0"
+            if i != 1:
+                tray.out["io_rdma"] = tray.out["io_rdma"].replace(f" netdev net{i}", "")
+        tray.out["io_rdma"] = tray.out["io_rdma"].replace("net1", "net1 netnsid 1")
+        tray.files["/sys/class/infiniband/mlx5_2/ports/1/counters/symbol_error"] = "7"
+        del tray.files["/sys/class/infiniband/mlx5_3/ports/1/counters/port_rcv_errors"]
+        peripherals.collect(tray)
+        self.assertEqual(tray.rows["network", "inventory"][0], "PASS")
+        self.assertEqual([tray.rows["network", f"mlx5_{i}:1"][0] for i in range(4)],
+                         ["PASS", "PASS", "WARN", "UNKNOWN"])
+        for i in range(4):
+            port = tray.rows["network", f"mlx5_{i}:1"][1]
+            self.assertEqual(port["interface"], "net1" if i == 1 else "")
+            self.assertEqual(port["fec_status"], "not_applicable")
+            self.assertIsNone(port["counters"]["fec_uncorrectable"])
+        self.assertEqual([a[-1] for a in tray.calls.values() if a[0] == "ethtool"], ["net4", "net5"])
+
+    def test_missing_ethernet_netdev_still_incomplete(self):
+        tray = Tray()
+        tray.out["io_rdma"] = tray.out["io_rdma"].replace(" netdev net0", "")
+        peripherals.collect(tray)
+        self.assertEqual(tray.rows["network", "mlx5_0:1"][0], "UNKNOWN")
+        self.assertEqual(tray.rows["network", "inventory"][0], "UNKNOWN")
+
+    def test_restricted_dpu_fec_not_counted_as_zero(self):
+        tray = Tray()
+        tray.out["io_stat_mlx5_4_1"] = "rx_packets: 99"
+        tray.out["io_fec_mlx5_4_1"] = "Configured FEC encodings: Auto"
+        del tray.out["io_stat_mlx5_5_1"]
+        tray.raw = {"io_stat_mlx5_5_1": {"skip_reason": "permission"},
+                    "io_fec_mlx5_5_1": {"skip_reason": "unsupported"}}
+        peripherals.collect(tray)
+        for i in (4, 5):
+            state, port = tray.rows["network", f"mlx5_{i}:1"]
+            self.assertEqual(state, "WARN")
+            self.assertEqual(port["fec_status"], "unavailable")
+            self.assertIsNone(port["counters"]["fec_uncorrectable"])
+        self.assertEqual(tray.rows["network", "inventory"][0], "PASS")
+
+    def test_site_rates_checked_on_specific_trays_and_ports(self):
+        rules = [{"role": "cx8", "rate_gbps": 400},
+                 {"role": "cx8", "device": "mlx5_2:1", "rate_gbps": 800},
+                 {"role": "cx8", "tray": "T02", "rate_gbps": 800}]
+        tray = Tray()
+        tray.port_rules = peripherals.port_rules(rules, "T01")
+        for i in range(2):
+            tray.files[f"/sys/class/infiniband/mlx5_{i}/ports/1/rate"] = "400 Gb/sec"
+        peripherals.collect(tray)
+        ports = [tray.rows["network", f"mlx5_{i}:1"] for i in range(4)]
+        self.assertEqual([p[0] for p in ports], ["PASS", "PASS", "PASS", "FAIL"])
+        self.assertEqual([p[1]["expected_rate_gbps"] for p in ports], [400, 400, 800, 400])
+        for order in (rules, rules[::-1]):
+            tray = Tray()
+            tray.port_rules = peripherals.port_rules(order, "T02")
+            peripherals.collect(tray)
+            self.assertEqual({row[0] for row in tray.rows.values()}, {"PASS"})
+
+    def test_standby_link_is_counted_but_not_certified(self):
+        for physical, expected in (("2: Polling", "WARN"), ("6: LinkErrorRecovery", "FAIL")):
+            tray = Tray()
+            tray.port_rules = peripherals.port_rules(
+                [{"role": "bf3", "device": "mlx5_5:1", "standby": True}], "T01")
+            tray.out["io_rdma"] = tray.out["io_rdma"].replace(" netdev net5", "")
+            path = "/sys/class/infiniband/mlx5_5/ports/1/"
+            tray.files[path + "state"] = "1: DOWN"
+            tray.files[path + "phys_state"] = physical
+            del tray.files[path + "rate"]
+            peripherals.collect(tray)
+            state, meta = tray.rows["network", "mlx5_5:1"]
+            self.assertEqual(state, expected)
+            self.assertTrue(meta["standby"])
+            self.assertIsNone(meta["expected_rate_gbps"])
+            self.assertNotIn("io_stat_mlx5_5_1", tray.calls)
+            self.assertEqual(tray.rows["network", "inventory"][0], "PASS")
+            self.assertEqual(tray.rows["network", "inventory"][1]["standby"], ["mlx5_5:1"])
+
+    def test_rules_with_wrong_role_or_nonexistent_port(self):
+        tray = Tray()
+        tray.port_rules = peripherals.port_rules(
+            [{"role": "bf3", "device": "mlx5_1:1", "standby": True}], "T01")
+        peripherals.collect(tray)
+        self.assertFalse(tray.rows["network", "mlx5_1:1"][1]["standby"])
+        self.assertEqual(tray.rows["network", "inventory"][0], "FAIL")
+        tray = Tray()
+        tray.port_rules = peripherals.port_rules(
+            [{"role": "bf3", "device": "mlx5_9:1", "standby": True}], "T01")
+        peripherals.collect(tray)
+        self.assertEqual(tray.rows["network", "inventory"][0], "UNKNOWN")
+
+    def test_port_rules_reject_ambiguous_or_unsafe_values(self):
+        valid = dict(role="bf3", rate_gbps=100)
+        for bad in (None, "[]", [1], [valid, valid], [dict(valid, role="IB")], [dict(valid, tray="T19")],
+                    [dict(valid, device="mlx5_1")], [dict(valid, rate_gbps=True)],
+                    [dict(valid, rate_gbps=0)], [dict(valid, rate_gbps=2000)], [dict(valid, unused=True)],
+                    [dict(role="cx8", standby=True)], [dict(valid, standby=True, device="mlx5_1:1")],
+                    [dict(role="bf3", device="mlx5_1:1", standby=1)]):
+            with self.subTest(rules=bad), self.assertRaises(ValueError):
+                peripherals.port_rules(bad, "T01")
