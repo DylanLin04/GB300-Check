@@ -1,12 +1,18 @@
-"""One SSH command per phase. Distribute only trusted collector source via stdin."""
+"""T01 uses SSH to inspect each tray and, when requested, send verified offline tools."""
+from collections import Counter
+from concurrent.futures import ThreadPoolExecutor
+import hashlib
 import json
 import os
 from pathlib import Path
 import re
+import shlex
 import subprocess
 import sys
+import tarfile
+import tempfile
 
-from .worker import Context
+from .worker import Context, stamp
 
 ROOT = Path(__file__).parent
 SSH = ["ssh", "-T", "-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=yes",
@@ -104,39 +110,219 @@ def fetch(index, hosts, local=False, active=None):
         return ctx.finish()
 
 
-def check_tools(hosts):
-    """Verify the runtime used for in-memory distribution, without installing software."""
-    from concurrent.futures import ThreadPoolExecutor
-    probe = b"""import sys, shutil, json
+# Read only. Finding a library in the loader cache does not initialise a GPU.
+_PROBE = rb"""import sys, shutil, json, os, subprocess
 tools = ('lscpu lsblk findmnt ls uname dmesg getconf dpkg-query systemctl lspci nvme ip ethtool '
          'rdma devlink ipmitool dmidecode nvidia-smi nvidia-imex-ctl ping').split()
-print(json.dumps([list(sys.version_info[:2]), [x for x in tools if not shutil.which(x)]]))
+
+def read(path):
+    try:
+        with open(path, encoding='utf-8') as f:
+            return f.read(65536).strip()
+    except OSError:
+        return ''
+
+def command(*argv):
+    try:
+        return subprocess.check_output(argv, stderr=subprocess.DEVNULL, timeout=2, text=True).strip()
+    except (OSError, subprocess.SubprocessError):
+        return ''
+
+release = dict(line.split('=', 1) for line in read('/etc/os-release').splitlines() if '=' in line)
+cache = command('/sbin/ldconfig', '-p').splitlines()
+paths = os.environ.get('LD_LIBRARY_PATH', '').split(':') + ['/usr/lib/aarch64-linux-gnu', '/usr/local/lib']
+def found(name):
+    candidates = [line.rsplit(' => ', 1)[-1] for line in cache if line.lstrip().startswith(name+' ')]
+    candidates.extend(os.path.join(d, name) for d in paths if os.path.isabs(d))
+    return any(os.path.isfile(path) for path in candidates)
+
+profile = dict(arch=os.uname().machine, deb=command('dpkg', '--print-architecture'),
+               system=release.get('ID', '').strip('"'), version=release.get('VERSION_ID', '').strip('"'),
+               page=os.sysconf('SC_PAGE_SIZE'), boot=read('/proc/sys/kernel/random/boot_id'),
+               missing_libs=[lib for lib in ('libcuda.so.1', 'libnccl.so.2') if not found(lib)])
+print(json.dumps([list(sys.version_info[:2]), [x for x in tools if not shutil.which(x)], profile]))
+"""
+_BOOT = Path("/proc/sys/kernel/random/boot_id")
+_BOOT_RE = re.compile(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}")
+
+
+def _probe(host):
+    cmd = ssh_command(host, "timeout -k 1 8 python3 -I -B -")
+    try:
+        proc = subprocess.run(cmd, input=_PROBE, capture_output=True, timeout=16)
+        if proc.returncode:
+            gap = _runtime_gap(proc.returncode, proc.stderr.decode(errors="replace"))
+            return {}, gap[1] if gap else f"无法运行采集程序，请核对 SSH、timeout 和 Python（{proc.returncode}）"
+        version, missing, *extra = json.loads(proc.stdout)
+        if (not isinstance(version, list) or len(version) != 2 or version < [3, 9]
+                or not isinstance(missing, list) or not all(isinstance(v, str) for v in missing)):
+            return {}, "请核对 Python 版本，要求 3.9 及以上"
+        profile = extra[0] if extra else {}
+        if not isinstance(profile, dict) or len(extra) > 1:
+            return {}, "主机环境信息格式异常"
+        profile["missing"] = missing
+        return profile, ""
+    except (subprocess.SubprocessError, OSError, ValueError, TypeError):
+        return {}, "连接、解释器或工具检查失败"
+
+
+def _profiles(hosts):
+    with ThreadPoolExecutor(max_workers=3) as pool:
+        return list(pool.map(_probe, hosts))
+
+
+def _platform_gap(p):
+    if p.get("arch") not in ("aarch64", "arm64") or p.get("deb") != "arm64":
+        return "未确认 ARM64 内核和 arm64 软件包架构"
+    if p.get("system") != "ubuntu" or p.get("version") != "24.04":
+        return "未确认 Ubuntu 24.04"
+    if p.get("page") != 65536:
+        return "系统页大小不符合 64 KiB 要求"
+    return ""
+
+
+def _describe(p):
+    notes = [_platform_gap(p) or "Ubuntu 24.04 ARM64、64 KiB 页"]
+    notes.append("缺少或不可执行 " + "、".join(p["missing"]) if p["missing"] else "预检工具齐全")
+    libs = p.get("missing_libs")
+    if not isinstance(libs, list) or not all(isinstance(v, str) for v in libs):
+        notes.append("未取得运行库信息")
+    else:
+        notes.append("未找到 " + "、".join(libs) if libs else "已找到 libcuda.so.1 和 libnccl.so.2")
+    return "，".join(notes)
+
+
+def check_tools(hosts):
+    """Probe all hosts. Missing optional tools and libraries affect only their own checks."""
+    results = _profiles(hosts)
+    for i, (profile, error) in enumerate(results, 1):
+        print(f"T{i:02d}", error or _describe(profile))
+    ready = sum(not err for _, err in results)
+    complete = sum(not err and not p["missing"] for p, err in results)
+    platform = sum(not err and not _platform_gap(p) for p, err in results)
+    libraries = sum(not err and p.get("missing_libs") == [] for p, err in results)
+    n = len(hosts)
+    print(f"可运行采集程序 {ready}/{n}，预检工具齐全 {complete}/{n}")
+    print(f"Ubuntu 24.04 ARM64 和 64 KiB 页符合要求 {platform}/{n}，找到 CUDA 和 NCCL 运行库 {libraries}/{n}")
+    if min(complete, platform, libraries) < n:
+        print("已获准时，可继续只读清点可访问的托盘。具体缺项和原因见采集报告。")
+    return 0 if ready == n and all("arch" not in p or not _platform_gap(p) for p, _ in results) else 1
+
+
+def _stage(root, stream):
+    """Stream exactly the release's package files, manifest and installer into one tar."""
+    source = root / "offline_bundle"
+    checks = source / "SHA256SUMS"
+    script = root / "scripts" / "install_on_gb300.sh"
+    if any(p.is_symlink() for p in (source, checks, script, source / "apt_arm64", script.parent)):
+        raise ValueError("离线软件或安装脚本路径不能是符号链接")
+    files = {}
+    for line in checks.read_text(encoding="utf-8").splitlines():
+        entry = re.fullmatch(r"([0-9a-f]{64})  (apt_arm64/[A-Za-z0-9][A-Za-z0-9.+:%_~-]*_(?:arm64|all)\.deb)", line)
+        if not entry or entry[2] in files:
+            raise ValueError("离线软件清单格式不符、架构不符或含重复软件包")
+        files[entry[2]] = source / entry[2]
+    if not files:
+        raise ValueError("离线软件清单为空")
+    files.update({"SHA256SUMS": checks, "install_on_gb300.sh": script})
+    with tarfile.open(mode="w|", fileobj=stream) as archive:
+        for name, path in files.items():
+            if path.is_symlink() or not path.is_file():
+                raise ValueError("缺少离线软件文件或文件是符号链接 " + name)
+            record = tarfile.TarInfo(name)
+            record.size, record.mode = path.stat().st_size, 0o600
+            with path.open("rb") as data:
+                archive.addfile(record, data)
+    return hashlib.sha256(checks.read_bytes()).hexdigest(), hashlib.sha256(script.read_bytes()).hexdigest()
+
+
+# Arguments are passed separately to bash -c. No hostnames, passwords or site
+# settings enter the shell program. A reboot invalidates the read-only probe.
+_RECEIVE = r"""
+set -euo pipefail
+umask 077
+[[ $(cat /proc/sys/kernel/random/boot_id) == "$1" ]] || { echo '托盘启动标识变化，未部署'; exit 1; }
+tmp=$(mktemp -d /var/tmp/gb300-check.XXXXXXXX)
+trap 'rm -rf -- "$tmp"' EXIT
+trap 'exit 1' HUP INT TERM
+cd "$tmp"
+tar --no-same-owner --no-same-permissions -xf -
+printf '%s  SHA256SUMS\n%s  install_on_gb300.sh\n' "$2" "$3" | sha256sum --quiet -c -
+sha256sum --quiet -c SHA256SUMS
+bash install_on_gb300.sh plan 2>&1 | tee plan.log
+if [[ "$4" == install ]] && ! grep -Fxq '已具备所需工具，无需安装' plan.log; then
+    grep -q '^待补装 ' plan.log || { echo '无法核实安装计划，未执行'; exit 1; }
+    if (( EUID == 0 )); then
+        bash install_on_gb300.sh install
+    else
+        sudo -n bash install_on_gb300.sh install
+    fi
+fi
+echo "GB300-Check $4 OK"
 """
 
-    def check(index):
-        host = hosts[index]
-        cmd = ssh_command(host, "timeout -k 1 8 python3 -I -B -")
-        try:
-            proc = subprocess.run(cmd, input=probe, capture_output=True, timeout=16)
-            if proc.returncode:
-                gap = _runtime_gap(proc.returncode, proc.stderr.decode(errors="replace"))
-                return False, False, gap[1] if gap else "无法运行采集程序，请核对 SSH、timeout 和 Python"
-            version, missing = json.loads(proc.stdout)
-            if not isinstance(missing, list) or version < [3, 9]:
-                return False, False, "请核对 Python 版本，要求 3.9 及以上"
-            note = ("可清点，缺少或不可执行 " + "、".join(missing) + "，相关项目可能跳过"
-                    if missing else "程序与采集工具就绪")
-            return True, not missing, note
-        except (subprocess.SubprocessError, OSError, ValueError, TypeError):
-            return False, False, "连接、解释器或工具检查失败"
 
-    with ThreadPoolExecutor(max_workers=3) as pool:
-        results = list(pool.map(check, range(len(hosts))))
-    for i, (_, _, text) in enumerate(results, 1):
-        print(f"T{i:02d}", text)
-    count = sum(ready for ready, _, _ in results)
-    complete = sum(full for _, full, _ in results)
-    print(f"可运行采集程序 {count}/{len(hosts)}，预检工具齐全 {complete}/{len(hosts)}")
-    if complete < len(hosts):
-        print("已获准时，可继续只读清点可访问的托盘。具体缺项和原因见采集报告。")
-    return 0 if count == len(hosts) else 1
+def _send(host, stream, boot, hashes, action, log):
+    command = shlex.join(["timeout", "-k", "15", "600", "bash", "-c", _RECEIVE,
+                          "gb300-check", boot, *hashes, action])
+    stream.seek(0)
+    try:
+        process = subprocess.run(ssh_command(host, command), stdin=stream, stdout=log,
+                                 stderr=subprocess.STDOUT, timeout=630)
+        if process.returncode in (124, 137):
+            return "超时，请核对远端安装状态，未重试"
+        if process.returncode:
+            return f"未完成，返回码 {process.returncode}，请核对权限及日志"
+        log.seek(max(0, log.tell() - 128))
+        tail = log.read()
+        if not tail.rstrip().endswith(f"GB300-Check {action} OK".encode()):
+            return "缺少远端完成记录，请检查日志"
+        return ""
+    except subprocess.TimeoutExpired:
+        return "超时，请核对远端安装状态，未重试"
+    except OSError:
+        return "无法启动 SSH 或读取离线包"
+
+
+def install_tools(hosts, root, logs, *, plan=False):
+    """After controller approval and media.verify_tree(), handle T01 through T18 in order."""
+    if hosts_from("\n".join(hosts)) != list(hosts):
+        raise ValueError("请核对 T01 至 T18 的地址清单")
+    phase, action = ("安装预演", "plan") if plan else ("离线安装", "install")
+    logs = Path(logs)
+    if logs.is_symlink():
+        raise ValueError("日志目录不能是符号链接")
+    logs.mkdir(parents=True, mode=0o700, exist_ok=True)
+    paths = [logs / f"T{i:02d}.log" for i in range(1, 19)]
+    if any(path.exists() or path.is_symlink() for path in paths):
+        raise ValueError("日志已经存在，请改用空目录")
+    print(f"整柜{phase}，逐台日志保存在 {logs}", flush=True)
+    own = _BOOT.read_text(encoding="ascii").strip()
+    if not _BOOT_RE.fullmatch(own):
+        raise ValueError("无法确认本机启动标识，未分发软件")
+    with tempfile.TemporaryFile(dir=logs) as stream:
+        hashes = _stage(Path(root), stream)
+        results = _profiles(hosts)
+        counts = Counter(p["boot"] for p, _ in results if isinstance(p.get("boot"), str))
+        first = results[0][0]
+        blocked = first.get("boot") != own or _platform_gap(first) or counts[own] != 1
+        completed = 0
+        for i, ((p, err), path, host) in enumerate(zip(results, paths, hosts), 1):
+            boot = p.get("boot")
+            reason = err or _platform_gap(p)
+            if not reason and (not isinstance(boot, str) or not _BOOT_RE.fullmatch(boot) or counts[boot] != 1):
+                reason = "托盘启动标识缺失、无效或重复，未分发"
+            if blocked:
+                reason = reason or "未确认 T01 为唯一主控且运行环境符合要求，整柜未分发"
+            with path.open("x+b", buffering=0) as log:
+                info = f"{stamp()} T{i:02d} {host} {phase}\n{err or _describe(p)}\n"
+                log.write(info.encode())
+                if not reason:
+                    print(f"T{i:02d} 正在{phase}", flush=True)
+                    reason = _send(host, stream, boot, hashes, action, log)
+                completed += not reason
+                result = reason or f"{phase}完成"
+                print(f"T{i:02d} {result}", flush=True)
+                log.write(f"\n{stamp()} {result}\n".encode())
+    print(f"整柜{phase}完成 {completed}/18")
+    return 0 if completed == 18 else 1
