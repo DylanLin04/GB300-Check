@@ -85,7 +85,7 @@ class OfflineMedia(unittest.TestCase):
 
     def test_prepare_and_check_bundle(self):
         for name in ("configs/hosts.txt", "configs/site.json", "configs/rack_devices.json",
-                     "configs/bmc.txt", "gb300/local.py", "tests/extra.py", ".env", "local.log"):
+                     "configs/bmc.txt", "configs/management.txt", "configs/management-ca.pem", "gb300/local.py", "tests/extra.py", ".env", "local.log"):
             (self.root / name).write_text("synthetic-local-only")
         path = media.prepare(self.root)
         self.assertEqual(path, self.folder / "gb300-check-offline.tar")
