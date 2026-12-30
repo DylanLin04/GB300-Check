@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# 仅在主控配置。可用同名环境变量覆盖默认值。
+# 现场配置只需在 T01 填写。可用同名环境变量覆盖默认值。
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 cd "$REPO_ROOT"
