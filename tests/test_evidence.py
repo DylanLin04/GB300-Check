@@ -11,6 +11,108 @@ from gb300 import worker, checks, disks, extras
 from tests.test_peripherals import Tray
 
 
+class ReadOnlySudoTest(unittest.TestCase):
+    def setUp(self):
+        with patch.object(worker.os, "geteuid", return_value=1000):
+            self.ctx = worker.Context("T01", "first", ["first"], allow_sudo=True)
+        self.denied = subprocess.CompletedProcess([], 1, b"", b"Permission denied")
+        self.success = subprocess.CompletedProcess([], 0, b"result", b"")
+
+    def test_only_exact_queries_retry_without_prompt_or_shell(self):
+        for index, (command, exe) in enumerate([
+            ("dmidecode --type 2,4,17", "/usr/sbin/dmidecode"),
+            ("ipmitool sdr elist all", "/usr/bin/ipmitool"),
+            ("ipmitool mc info", "/usr/bin/ipmitool"),
+            ("ipmitool fru print", "/usr/bin/ipmitool"),
+            ("ipmitool sel list last 32", "/usr/bin/ipmitool"),
+            ("nvme smart-log /dev/nvme12 -o json", "/usr/sbin/nvme"),
+        ]):
+            args = command.split()
+            key = f"query_{index}"
+            with self.subTest(command=command), patch.object(worker.subprocess, "run",
+                    side_effect=[self.denied, self.success]) as run:
+                self.assertEqual(self.ctx.cmd(key, args), (0, "result"))
+                ordinary, retry = run.call_args_list
+                self.assertEqual(ordinary.args[0], args)
+                self.assertEqual(retry.args[0], ["/usr/bin/sudo", "-n", "--", exe, *args[1:]])
+                self.assertFalse(retry.kwargs.get("shell"))
+                self.assertEqual(retry.kwargs["stdin"], subprocess.DEVNULL)
+                self.assertEqual(self.ctx.raw[key]["first_attempt"]["stderr"], "Permission denied")
+                self.assertNotIn("skip_reason", self.ctx.raw[key])
+
+    def test_no_retry_for_other_queries_or_other_errors(self):
+        allowed = ["ipmitool", "mc", "info"]
+        with patch.object(worker.os, "geteuid", return_value=0):
+            privileged = worker.Context("T01", "first", [], allow_sudo=True)
+        for index, (ctx, command, result) in enumerate([
+            (worker.Context("T01", "first", []), allowed, self.denied),
+            (privileged, allowed, self.denied),
+            (self.ctx, allowed, self.success),
+            (self.ctx, allowed, FileNotFoundError()),
+            (self.ctx, allowed, subprocess.CompletedProcess([], 1, b"", b"I/O error: Permission denied")),
+            (self.ctx, allowed + ["extra"], self.denied),
+            (self.ctx, ["ipmitool", "chassis", "status"], self.denied),
+            (self.ctx, ["nvme", "smart-log", "/dev/nvme0n1", "-o", "json"], self.denied),
+            (self.ctx, ["nvme", "smart-log", "/dev/nvme1/other", "-o", "json"], self.denied),
+            (self.ctx, ["nvidia-smi", "-q"], self.denied),
+            (self.ctx, ["cat", "/sys/class/dmi/id/product_serial"], self.denied),
+        ]):
+            with self.subTest(index=index), patch.object(worker.subprocess, "run", side_effect=[result]) as run:
+                ctx.cmd(f"cmd_{index}", command)
+                self.assertEqual(run.call_count, 1)
+                self.assertEqual(run.call_args.args[0], command)
+
+    def test_no_sudo_or_denied_is_a_skip_and_next_query_still_runs(self):
+        for index, result in enumerate((FileNotFoundError(), PermissionError(),
+                subprocess.CompletedProcess([], 1, b"", b"sudo: a password is required"))):
+            key = f"query_{index}"
+            with patch.object(worker.subprocess, "run", side_effect=[self.denied, result, self.success]) as run:
+                self.ctx.cmd(key, ["ipmitool", "fru", "print"])
+                self.ctx.add("bmc", "FRU", "UNKNOWN", "无法读取", evidence=key)
+                self.assertEqual(self.ctx.rows[-1]["status"], "SKIP")
+                self.assertEqual(self.ctx.rows[-1]["details"]["skip_reason"], "permission")
+                self.assertIn("sudo -n", self.ctx.rows[-1]["summary"])
+                self.assertEqual(self.ctx.cmd("next_" + key, ["lscpu"]), (0, "result"))
+                self.assertEqual(run.call_count, 3)
+
+    def test_both_attempts_filter_logs_and_share_the_time_limit(self):
+        logs = b"other confidential data\nNVRM: Xid 1 pid=29 name=private"
+        first = subprocess.CompletedProcess([], 1, logs, b"Operation not permitted")
+        second = subprocess.CompletedProcess([], 0, logs, b"")
+        self.ctx.deadline = 103
+        clock = [100]
+        def query(*args, **kwargs):
+            clock[0] += 1
+            return first if clock[0] == 101 else second
+        with patch.object(worker.time, "monotonic", side_effect=lambda: clock[0]), \
+                patch.object(worker.subprocess, "run", side_effect=query) as run:
+            self.assertEqual(self.ctx.cmd("kernel_faults", ["dmesg", "--color=never"]),
+                             (0, "NVRM: Xid 1 [redacted]"))
+            self.assertEqual([c.kwargs["timeout"] for c in run.call_args_list], [3, 2])
+            self.assertEqual(run.call_args.args[0][3], "/usr/bin/dmesg")
+            self.assertNotIn("confidential", json.dumps(self.ctx.raw))
+            self.assertNotIn("private", json.dumps(self.ctx.raw))
+            self.ctx.cmd("late", ["ipmitool", "mc", "info"], seconds=0)
+            self.assertEqual(run.call_count, 2)
+
+    def test_only_three_dmi_files_can_retry_and_denials_stay_visible(self):
+        with patch("builtins.open", side_effect=PermissionError(13, "Permission denied")), \
+                patch.object(worker.subprocess, "run", return_value=self.success) as run:
+            for name in ("product_serial", "chassis_serial", "board_serial"):
+                path = "/sys/class/dmi/id/" + name
+                self.assertEqual(self.ctx.read(path), "result")
+                self.assertEqual(run.call_args.args[0], ["/usr/bin/sudo", "-n", "--", "/usr/bin/cat", path])
+                entry = self.ctx.raw["sysfs"][path]
+                self.assertEqual(entry["first_attempt"]["errno"], 13)
+                self.assertNotIn("errno", entry)
+            self.assertEqual(self.ctx.read("/sys/class/dmi/id/product_uuid"), "")
+            self.assertEqual(self.ctx.read("/sys/class/dmi/id/../id/product_serial"), "")
+            self.assertEqual(run.call_count, 3)
+            run.return_value = self.denied
+            self.assertEqual(self.ctx.read(path), "")
+            self.assertEqual(self.ctx.raw["sysfs"][path]["errno"], 13)
+
+
 class TransportTest(unittest.TestCase):
     def test_tool_gaps_do_not_block_read_only_precheck(self):
         hosts = [f"tray{i:02}" for i in range(1, 19)]
@@ -139,26 +241,32 @@ class TransportTest(unittest.TestCase):
         compile(active, "controller.py", "exec")
         self.assertIn(b"signal.alarm(36)", active)
 
-    def test_remote_privilege_is_explicit_and_noninteractive(self):
-        for env, expected, opts in (({"SSH_USER": "root"}, "timeout", ["-l", "root"]),
-                                    ({"GB300_SUDO": "1"}, "sudo -n -- timeout", []),
-                                    ({}, "timeout", [])):
-            with patch.dict("os.environ", env, clear=True), patch.object(transport.subprocess, "run",
-                    return_value=subprocess.CompletedProcess([], 1, b"", b"sudo: a password is required")) as call:
+    def test_same_login_for_all_modes_only_remote_inventory_retries_queries(self):
+        for env in ({}, {"SSH_USER": "root", "GB300_SUDO": "1"}, {"GB300_SUDO": "yes"}):
+            with self.subTest(env=env), patch.dict("os.environ", env, clear=True), patch.object(
+                    transport.subprocess, "run", return_value=subprocess.CompletedProcess(
+                        [], 1, b"", b"sudo: a password is required")) as call:
                 profile, note = transport._probe("first")
                 self.assertIn("sudo -n", note)
                 self.assertFalse(profile)
-                transport.fetch(0, ["first"])
+                result = transport.fetch(0, ["first"])
+                self.assertEqual(result["rows"][0]["details"]["skip_reason"], "permission")
                 transport.fetch(0, ["first"], active={})
-                for command in call.call_args_list:
+                transport.fetch(0, ["first"], local=True)
+                calls = call.call_args_list
+                for command in calls[:3]:
                     args = command.args[0]
-                    self.assertTrue(args[-1].startswith(expected + " -k 1 "))
-                    self.assertEqual(args[len(transport.SSH):-2], opts)
-                    self.assertEqual(args[-2], "first")
-                    self.assertNotIn("-S", args[-1])
-                self.assertEqual([c.kwargs["timeout"] for c in call.call_args_list], [16, 115, 42])
-        with patch.dict("os.environ", {"GB300_SUDO": "yes"}), self.assertRaises(ValueError):
-            transport._probe("first")
+                    self.assertEqual(args[:-1], [*transport.SSH, "first"])
+                    self.assertNotIn("-l", args)
+                    self.assertTrue(args[-1].startswith("timeout -k 1 "))
+                    self.assertNotIn("sudo", args[-1])
+                self.assertEqual(calls[3].args[0], [transport.sys.executable, "-I", "-B", "-"])
+                self.assertEqual([c.kwargs["timeout"] for c in calls], [16, 115, 42, 115])
+                self.assertNotIn(b"sudo", calls[0].kwargs["input"])
+                for invocation, permitted in zip(calls[1:], (True, False, False)):
+                    self.assertIn(f", allow_sudo={permitted})".encode(), invocation.kwargs["input"])
+        active = transport.payload("T01", "first", ["first"], active={}, allow_sudo=True)
+        self.assertIn(b", allow_sudo=False)", active)
 
     def test_read_only_payload_propagates_only_inventory_options(self):
         imex = ["imex01", "imex02"]
