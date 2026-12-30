@@ -119,10 +119,51 @@ class Offline(unittest.TestCase):
             self.assertTrue(all(p in ("/redfish/v1/Managers", "/redfish/v1/Systems",
                                       "/redfish/v1/Managers/1") for _, p in self.calls))
 
-    def test_auth_redirect_and_response_limits(self):
-        self.docs["Managers"] = 401
-        self.assertEqual(self.inspect(), {"access": "UNKNOWN"})
-        self.assertEqual(len(self.calls), 1)
+    def test_denied_controller_is_not_retried(self):
+        for code, note in ((401, "认证未通过"), (403, "只读权限不足")):
+            with self.subTest(code=code):
+                self.calls.clear()
+                self.docs["Managers"] = code
+                self.assertEqual(self.inspect(), {"access": "SKIP"})
+                self.assertEqual(len(self.calls), 1)
+                self.assertIn(note, self.rows["access"][1])
+                self.assertEqual(self.raw["redfish"][0]["details"], {
+                    "skip_reason": "permission", "http_status": code, "resource": "Managers"})
+                self.assertNotIn("synthetic-key", str((self.raw, self.rows)))
+
+    def test_denial_retains_prior_findings(self):
+        self.docs["Systems/1"]["Status"]["Health"] = "Critical"
+        self.docs["Systems/1/Memory"] = 403
+        result = self.inspect()
+        self.assertEqual(result["Managers01"], "PASS")
+        self.assertEqual(result["Systems01"], "FAIL")
+        self.assertEqual(result["access"], "SKIP")
+        self.assertEqual(self.calls[-1], ("GET", "/redfish/v1/Systems/1/Memory"))
+
+    def test_unsupported_queries_do_not_hide_other_devices(self):
+        self.docs["Systems/1/Memory"] = 405
+        self.docs["Systems/1/Processors/2"] = 501
+        self.docs["Chassis/C/Drives/3"]["Status"]["Health"] = "Critical"
+        result = self.inspect()
+        self.assertEqual(result["NetworkInterfaces01"], "PASS")
+        self.assertEqual(result["Drives01"], "FAIL")
+        self.assertNotIn("UNKNOWN", result.values())
+        skipped = [row for row in self.rows.values() if row[0] == "SKIP"]
+        self.assertEqual(len(skipped), 2)
+        self.assertEqual({row[2]["http_status"] for row in skipped}, {405, 501})
+        for _, summary, details in skipped:
+            self.assertIn("不支持", summary)
+            self.assertEqual(details["skip_reason"], "unsupported")
+
+    def test_missing_reference_and_controller_error_are_unknown(self):
+        self.docs["Systems/1/Memory/2"] = 404
+        self.docs["Systems/1/Processors"] = 503
+        result = self.inspect()
+        self.assertIn("UNKNOWN", result.values())
+        self.assertNotIn("SKIP", result.values())
+        self.assertEqual(result["Drives01"], "PASS")
+
+    def test_redirect_and_response_limits(self):
         self.docs["Managers"] = 302
         self.docs["Systems"] = b" " * redfish.MAX_BYTES + b"{}"
         self.calls.clear()
