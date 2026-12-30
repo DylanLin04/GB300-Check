@@ -224,8 +224,8 @@ class PeripheralTest(unittest.TestCase):
         peripherals.collect(tray)
         for i in (4, 5):
             state, port = tray.rows["network", f"mlx5_{i}:1"]
-            self.assertEqual(state, "WARN")
-            self.assertEqual(port["fec_status"], "unavailable")
+            self.assertEqual(state, "WARN" if i == 4 else "UNKNOWN")
+            self.assertEqual(port["fec_status"], "unavailable" if i == 4 else "permission")
             self.assertIsNone(port["counters"]["fec_uncorrectable"])
         self.assertEqual(tray.rows["network", "inventory"][0], "PASS")
 
