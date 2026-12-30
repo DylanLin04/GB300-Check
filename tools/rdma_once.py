@@ -13,6 +13,7 @@ from types import SimpleNamespace
 
 
 SIZE = 4096
+route_sudo = None  # Supplied only by the rack runner for the exact route query.
 _PORT = re.compile(r"(mlx5_[0-9]+):([1-9][0-9]{0,2})")
 _BDF = re.compile(r"[0-9a-f]{4}:[0-9a-f]{2}:[0-9a-f]{2}\.[0-7]")
 
@@ -58,11 +59,22 @@ def _roce_route(plan):
         if src == dst or any(a.is_multicast or a.is_unspecified or a.is_loopback or
                              a.is_reserved or a.is_link_local for a in (src, dst)):
             raise ValueError
-        result = subprocess.run(["ip", "-j", "route", "get", str(dst), "from", str(src)],
-                                stdin=subprocess.DEVNULL, capture_output=True, timeout=2)
-        if result.returncode:
-            if b"Permission denied" in result.stderr or b"Operation not permitted" in result.stderr:
+        args = ["-j", "route", "get", str(dst), "from", str(src)]
+        deadline = time.monotonic() + 2
+        try:
+            result = subprocess.run(["ip", *args], stdin=subprocess.DEVNULL, capture_output=True, timeout=2)
+        except PermissionError:
+            result = None
+        if result is None or (result.returncode and re.search(rb"Permission denied|Operation not permitted", result.stderr)):
+            if route_sudo is None:
                 raise Skip("permission", "没有权限复核 RoCE 端口的直连路由")
+            try:
+                result = route_sudo(["/usr/bin/ip", *args], max(0, deadline - time.monotonic()))
+            except OSError as exc:
+                raise Skip("permission", "无法使用 sudo 复核 RoCE 直连路由") from exc
+            if result.returncode and re.search(rb"sudo:|Permission denied|Operation not permitted", result.stderr):
+                raise Skip("permission", "sudo 未获准复核 RoCE 直连路由")
+        if result.returncode:
             raise ValueError
         route, = json.loads(result.stdout)
         if (not isinstance(route, dict) or route.get("dev") != interface or
