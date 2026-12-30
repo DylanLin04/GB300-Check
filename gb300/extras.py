@@ -1,4 +1,4 @@
-"""Read-only host inventory adapted from GB300-Test extras, rack and inventory_doc."""
+"""Read-only inventory of processors, memory, PCIe devices, firmware and software."""
 import errno
 import re
 from pathlib import Path
