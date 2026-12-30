@@ -126,7 +126,8 @@ class Exports(unittest.TestCase):
 
     def test_single_file_sample_and_credential_filter(self):
         self.assertEqual(snapshot.read(None, _safe_json), {})
-        example = Path(__file__).resolve().parents[1] / "configs/rack_devices.example.json"
+        example = self.root / "single.json"
+        self.write("single", dict(self.rack, example=True))
         self.assertEqual(snapshot.read(example, _safe_json), _safe_json(example))
         path = self.root / "nvlink.json"
         for invalid in ('{"rack_id":"x","rack_id":"y"}', '{"password":"synthetic"}', '{"rack_w":NaN}'):
