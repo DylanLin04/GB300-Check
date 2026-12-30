@@ -54,6 +54,9 @@ class Snapshot:
                      " Node #1 - t02 - READY - Version: 580.1\nDomain State: UP\n")
 
     def cmd(self, name, args, seconds):
+        if name == "gpu_imex_nodes":
+            assert args == ["cat", "/etc/nvidia-imex/nodes_config.cfg"] and seconds <= 2
+            return self.rc.get(name, 0), self.data[name]
         assert seconds <= 5 and args[0] in ("nvidia-smi", "nvidia-imex-ctl")
         return self.rc.get(name, 0), self.data[name]
 
@@ -120,6 +123,36 @@ class TestGraphics(unittest.TestCase):
             self.assertEqual(ctx.check("fabric", "拓扑"), "FAIL")
             ctx.data["gpu_topo"] = ctx.data["gpu_topo"].replace("GPU1", "GPU5", 1)
             self.assertEqual(ctx.check("fabric", "拓扑"), "UNKNOWN")
+
+    def test_imex_private_nodes_discovered_without_manual_configuration(self):
+        ctx = Snapshot()
+        ctx.hosts = ctx.imex_hosts = [f"tray{i}" for i in range(18)]
+        nodes = [f"10.30.0.{i + 1}" for i in range(18)]
+        ctx.data["gpu_imex_nodes"] = "# nodes\n" + "\n".join(node + "  # address" for node in nodes)
+        ctx.data["gpu_imex"] = "Domain State: UP\n" + "".join(
+            f" Node #{i} - {node} - READY - Version: 580.1\n" for i, node in enumerate(reversed(nodes)))
+        self.assertEqual(ctx.check("fabric", "IMEX"), "PASS")
+        info = ctx.out["fabric", "IMEX"][1]
+        self.assertEqual(info["expected"], nodes)
+        self.assertEqual(info["source"], "nodes_config.cfg")
+        ctx.data["gpu_imex"] = ctx.data["gpu_imex"].replace("10.30.0.18", "10.30.0.19")
+        self.assertEqual(ctx.check("fabric", "IMEX"), "UNKNOWN")
+        ctx.data["gpu_imex"] = ctx.data["gpu_imex"].replace("READY", "DOWN")
+        self.assertEqual(ctx.check("fabric", "IMEX"), "FAIL")
+
+    def test_imex_malformed_config_cannot_turn_into_a_pass(self):
+        ctx = Snapshot()
+        ctx.hosts = [f"tray{i}" for i in range(18)]
+        ctx.data["gpu_imex"] = "Domain State: UP\n" + "".join(
+            f" Node #{i} - {node} - READY\n" for i, node in enumerate(ctx.hosts))
+        for last in ("", "TRAY0", "foo bar", "300.1.2.3"):
+            ctx.data["gpu_imex_nodes"] = "\n".join(ctx.hosts[:-1] + [last])
+            self.assertEqual(ctx.check("fabric", "IMEX"), "UNKNOWN")
+        ctx.rc["gpu_imex_nodes"] = 1
+        self.assertEqual(ctx.check("fabric", "IMEX"), "PASS")
+        self.assertEqual(ctx.out["fabric", "IMEX"][1]["source"], "hosts.txt")
+        ctx.data["gpu_imex"] = ctx.data["gpu_imex"].replace("tray1 ", "other ")
+        self.assertEqual(ctx.check("fabric", "IMEX"), "UNKNOWN")
 
     def test_imex_dedicated_addresses_require_distinct_nodes(self):
         ctx = Snapshot()
