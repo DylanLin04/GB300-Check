@@ -3,6 +3,7 @@
 /site.json
 /configs/hosts.txt
 /configs/bmc.txt
+/configs/rack_inputs/
 /configs/*.json
 !/configs/*.example.json
 !/configs/gb300_theoretical_specs.json
