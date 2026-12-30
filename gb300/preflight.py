@@ -12,9 +12,12 @@ def index_rows(rows):
 
 
 def _unavailable(row):
-    return (row.get("status") == "SKIP" and
-            row["details"].get("skip_reason") in ("missing_tool", "permission", "unsupported") and
-            bool(row["details"].get("skip_note")))
+    data = row.get("details", {})
+    reason = data.get("skip_reason")
+    if reason == "permission" and row.get("status") == "UNKNOWN":
+        return bool(data.get("skip_note"))
+    return (row.get("status") == "SKIP" and reason in ("missing_tool", "permission", "unsupported")
+            and bool(data.get("skip_note")))
 
 
 def pairs(network, idx):
