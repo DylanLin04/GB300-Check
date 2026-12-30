@@ -44,7 +44,7 @@ def guard(ctx, ids, key):
 
 
 def tiny_once(ctx, source, mode, ids, key):
-    expected = [19, 22, 43, 50] if mode == "matrix" else [10] * 4
+    expected = dict(shape=[64, 64], checked=4096, mismatches=0) if mode == "matrix" else [10] * 4
     env = dict(os.environ, GB300_ONCE_AUTHORIZED="1")
     try:
         p = subprocess.run([sys.executable, "-I", "-B", "-", mode, *ids], input=source.encode(),
@@ -72,7 +72,7 @@ def tiny_once(ctx, source, mode, ids, key):
             raise ValueError
         if data["observed"] != expected:
             return "FAIL", "结果不一致", data
-        return "PASS", ("一次 2×2 FP32 乘法" if mode == "matrix" else "同托盘四卡一次 int32 求和") + "，逐值一致", data
+        return "PASS", ("一次 64×64 FP32 乘法，核对 4096 项" if mode == "matrix" else "同托盘四卡一次 int32 求和") + "，逐值一致", data
     except (FileNotFoundError, PermissionError) as exc:
         ctx.raw[key] = {"error": type(exc).__name__}
         reason = "permission" if isinstance(exc, PermissionError) else "missing_tool"
@@ -158,13 +158,18 @@ def run(ctx, functional, source, plan):
     ids = plan.get("uuids")
     skip_nccl = plan.get("skip_nccl", "")
     nccl_reason = plan.get("nccl_reason", "unsupported")
-    if (plan.get("authorized") is not True or not isinstance(ids, list) or len(ids) != GPU_COUNT
-            or not all(isinstance(uid, str) and uid for uid in ids) or len(set(ids)) != GPU_COUNT
+    needs_gpu = bool({"01_gpu", "02_comm_nvlink"}.intersection(modules))
+    valid_ids = (isinstance(ids, list) and len(ids) == GPU_COUNT
+                 and all(isinstance(uid, str) and uid for uid in ids) and len(set(ids)) == GPU_COUNT)
+    if (plan.get("authorized") is not True or (needs_gpu and not valid_ids)
             or not isinstance(skip_nccl, str) or (skip_nccl and nccl_reason not in (*SKIP_REASONS, "prerequisite"))
             or not plan.get("boot") or ctx.read("/proc/sys/kernel/random/boot_id").strip() != plan["boot"]):
         reason = "未授权或设备身份、启动标识无法核实"
         ctx.add("function", "stop", "UNKNOWN", reason)
         _skipped(ctx, modules, reason)
+        return ctx.finish()
+    if not needs_gpu:
+        _host_once(ctx, functional, plan, modules)
         return ctx.finish()
     operations = []
     if "01_gpu" in modules:
@@ -175,9 +180,10 @@ def run(ctx, functional, source, plan):
     stop = _guard_reason(ctx, ids, "gate_initial")
     if stop:
         _skipped(ctx, modules, stop)
-        ctx.add("function", "stop", "UNKNOWN", stop)
+        ctx.add("function", "stop", "UNKNOWN", stop, {"tray_only": True})
         return ctx.finish()
     local_skip = _host_once(ctx, functional, plan, modules) if HOST_MODULES.intersection(modules) else ""
+    uncertain = False
     unavailable = {}
     if skip_nccl:
         unavailable["nccl"] = (skip_nccl, nccl_reason, None)
@@ -204,9 +210,10 @@ def run(ctx, functional, source, plan):
             # The child exited and reported a failure. Do not reuse this card in NCCL.
             unavailable.setdefault("nccl", (f"{device} 单次验证失败，本托盘不做四卡通信", "prerequisite", key))
         elif state not in ("PASS", "FAIL"):
+            uncertain = state == "UNKNOWN"
             stop = f"{device} {note}"
     if not stop:
         stop = _guard_reason(ctx, ids, "gate_after")
     if stop:
-        ctx.add("function", "stop", "UNKNOWN", stop)
+        ctx.add("function", "stop", "UNKNOWN", stop, {"tray_only": not uncertain})
     return ctx.finish()
