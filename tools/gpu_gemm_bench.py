@@ -1,4 +1,4 @@
-"""受控子进程。一次 2×2 FP32 乘法，或同托盘四卡一次单整数归约。"""
+"""受控子进程。一次 64×64 FP32 矩阵乘法，或同托盘四卡一次单整数归约。"""
 import ctypes as c
 from contextlib import ExitStack
 import json
@@ -10,34 +10,38 @@ import sys
 import uuid
 
 
-# One thread per output. The 48-byte buffer contains two input matrices
-# followed by four output entries. All input and output values are exact.
+# A, B and C occupy 16 KiB each, row-major. Each block owns one row of C,
+# each thread one column. The only loop sums the 64 terms of that one dot product.
 PTX = b"""
 .version 7.0
 .target sm_80
 .address_size 64
-.visible .entry mat2(.param .u64 base)
+.visible .entry mat64(.param .u64 base)
 {
+    .reg .pred %more;
     .reg .b32 %r<3>;
-    .reg .b64 %p<5>;
-    .reg .f32 %f<6>;
+    .reg .b64 %p<4>;
+    .reg .f32 %f<3>;
     ld.param.u64 %p0, [base];
-    mov.u32 %r0, %tid.x;
-    and.b32 %r1, %r0, 2;
-    and.b32 %r2, %r0, 1;
-    mul.wide.u32 %p1, %r1, 4;
-    mul.wide.u32 %p2, %r2, 4;
-    mul.wide.u32 %p3, %r0, 4;
+    mov.u32 %r0, %ctaid.x;
+    mov.u32 %r1, %tid.x;
+    mul.wide.u32 %p1, %r0, 256;
+    mul.wide.u32 %p2, %r1, 4;
     add.u64 %p1, %p0, %p1;
+    add.u64 %p3, %p1, %p2;
     add.u64 %p2, %p0, %p2;
-    add.u64 %p3, %p0, %p3;
+    mov.u32 %r2, 64;
+    mov.f32 %f2, 0f00000000;
+dot_product:
     ld.global.f32 %f0, [%p1];
-    ld.global.f32 %f1, [%p1+4];
-    ld.global.f32 %f2, [%p2+16];
-    ld.global.f32 %f3, [%p2+24];
-    mul.rn.f32 %f4, %f0, %f2;
-    fma.rn.f32 %f5, %f1, %f3, %f4;
-    st.global.f32 [%p3+32], %f5;
+    ld.global.f32 %f1, [%p2+16384];
+    fma.rn.f32 %f2, %f0, %f1, %f2;
+    add.u64 %p1, %p1, 4;
+    add.u64 %p2, %p2, 256;
+    sub.u32 %r2, %r2, 1;
+    setp.ne.u32 %more, %r2, 0;
+    @%more bra dot_product;
+    st.global.f32 [%p3+32768], %f2;
     ret;
 }
 """
@@ -144,18 +148,35 @@ def _prepare(cuda, stack, device, data):
 
 
 def _matrix(cuda, device):
+    # All products and partial sums are exact FP32 integers (64*4096*33 < 2**24).
+    n = 64
+    cells = n * n
+    a = list(range(1, cells + 1))
+    b = [(5 * k + j) % 67 - 33 for k in range(n) for j in range(n)]
+    buf = (c.c_float * (3 * cells))(*(a + b + [math.nan] * cells))
     with ExitStack() as stack:
-        buf = (c.c_float * 12)(1, 2, 3, 4, 5, 6, 7, 8)
         _, ptr = _prepare(cuda, stack, device, buf)
         module, kernel = P(), P()
         cuda.cuModuleLoadData(c.byref(module), PTX)
         stack.callback(cuda.cuModuleUnload, module)
-        cuda.cuModuleGetFunction(c.byref(kernel), module, b"mat2")
+        cuda.cuModuleGetFunction(c.byref(kernel), module, b"mat64")
         params = (P * 1)(c.addressof(ptr))
-        cuda.cuLaunchKernel(kernel, 1, 1, 1, 4, 1, 1, 0, None, params, None)
+        cuda.cuLaunchKernel(kernel, n, 1, 1, n, 1, 1, 0, None, params, None)
         cuda.cuCtxSynchronize()
         cuda.cuMemcpyDtoH_v2(buf, ptr, c.sizeof(buf))
-        return [19, 22, 43, 50], [x if math.isfinite(x) else None for x in buf[8:]]
+    # Release the GPU before checking all outputs against the original CPU inputs.
+    expected = dict(shape=[n, n], checked=cells, mismatches=0)
+    observed = dict(shape=[n, n], checked=0, mismatches=0)
+    for pos, value in enumerate(buf[2 * cells:]):
+        i, j = divmod(pos, n)
+        reference = sum(a[i*n + k] * b[k*n + j] for k in range(n))
+        observed["checked"] += 1
+        if value != reference:
+            observed["mismatches"] += 1
+            if "first_mismatch" not in observed:
+                observed["first_mismatch"] = dict(row=i, col=j, expected=reference,
+                                                 observed=value if math.isfinite(value) else None)
+    return expected, observed
 
 
 def _nccl(cuda, nccl, devices):
