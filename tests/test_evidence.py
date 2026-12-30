@@ -62,14 +62,14 @@ class ReadOnlySudoTest(unittest.TestCase):
                 self.assertEqual(run.call_count, 1)
                 self.assertEqual(run.call_args.args[0], command)
 
-    def test_no_sudo_or_denied_is_a_skip_and_next_query_still_runs(self):
+    def test_denied_is_unresolved_and_next_query_still_runs(self):
         for index, result in enumerate((FileNotFoundError(), PermissionError(),
                 subprocess.CompletedProcess([], 1, b"", b"sudo: a password is required"))):
             key = f"query_{index}"
             with patch.object(worker.subprocess, "run", side_effect=[self.denied, result, self.success]) as run:
                 self.ctx.cmd(key, ["ipmitool", "fru", "print"])
                 self.ctx.add("bmc", "FRU", "UNKNOWN", "无法读取", evidence=key)
-                self.assertEqual(self.ctx.rows[-1]["status"], "SKIP")
+                self.assertEqual(self.ctx.rows[-1]["status"], "UNKNOWN")
                 self.assertEqual(self.ctx.rows[-1]["details"]["skip_reason"], "permission")
                 self.assertIn("sudo -n", self.ctx.rows[-1]["summary"])
                 self.assertEqual(self.ctx.cmd("next_" + key, ["lscpu"]), (0, "result"))
@@ -117,6 +117,8 @@ class TransportTest(unittest.TestCase):
     def test_tool_gaps_do_not_block_read_only_precheck(self):
         hosts = [f"tray{i:02}" for i in range(1, 19)]
         def fake(argv, **kwargs):
+            if kwargs["timeout"] == 18:
+                return subprocess.CompletedProcess(argv, 0, b'{"user":"u","gaps":[],"password":false,"checked":1}', b"")
             missing = ["nvme", "ipmitool"] if argv[-2] == "tray01" else []
             return subprocess.CompletedProcess(argv, 0, json.dumps([[3, 9], missing]).encode(), b"")
 
@@ -157,7 +159,7 @@ class TransportTest(unittest.TestCase):
 
     def test_unsupported_interpreter_is_not_confused_with_ssh_failure(self):
         for rc, diagnostic, status in [(78, b"", "SKIP"), (127, b"timeout: not found", "SKIP"),
-                                         (126, b"python3: Permission denied", "SKIP"),
+                                         (126, b"python3: Permission denied", "UNKNOWN"),
                                          (255, b"Permission denied (publickey)", "UNKNOWN")]:
             with self.subTest(rc=rc), patch.object(transport.subprocess, "run",
                     return_value=subprocess.CompletedProcess([], rc, b"", diagnostic)):
@@ -183,7 +185,7 @@ class TransportTest(unittest.TestCase):
                 ctx.cmd(key, ["tool"])
             ctx.add("host", key, "UNKNOWN", "查询失败", evidence=key)
             row = ctx.rows[-1]
-            self.assertEqual(row["status"], "SKIP" if reason else "UNKNOWN")
+            self.assertEqual(row["status"], "SKIP" if reason and reason != "permission" else "UNKNOWN")
             self.assertEqual(row["details"].get("skip_reason"), reason)
             self.assertEqual(ctx.raw[key].get("skip_reason"), reason)
         self.assertIn("tool 查询异常，退出码 1", ctx.rows[4]["summary"])
@@ -221,7 +223,7 @@ class TransportTest(unittest.TestCase):
             return subprocess.CompletedProcess(argv, 0, tray.out[key].encode(), b"")
         with patch.object(ctx, "read", side_effect=tray.read), patch.object(worker.subprocess, "run", side_effect=run):
             disks._storage(ctx)
-        self.assertEqual([r["status"] for r in ctx.rows], ["PASS", "PASS", "SKIP", "PASS"])
+        self.assertEqual([r["status"] for r in ctx.rows], ["PASS", "PASS", "UNKNOWN", "PASS"])
         self.assertIn("权限不足", ctx.rows[2]["summary"])
         self.assertEqual(ctx.rows[2]["details"]["serial"], "S1")
 
@@ -241,7 +243,7 @@ class TransportTest(unittest.TestCase):
         compile(active, "controller.py", "exec")
         self.assertIn(b"signal.alarm(36)", active)
 
-    def test_same_login_for_all_modes_only_remote_inventory_retries_queries(self):
+    def test_same_unprivileged_login_for_all_modes_and_scoped_retries(self):
         for env in ({}, {"SSH_USER": "root", "GB300_SUDO": "1"}, {"GB300_SUDO": "yes"}):
             with self.subTest(env=env), patch.dict("os.environ", env, clear=True), patch.object(
                     transport.subprocess, "run", return_value=subprocess.CompletedProcess(
@@ -262,11 +264,11 @@ class TransportTest(unittest.TestCase):
                     self.assertNotIn("sudo", args[-1])
                 self.assertEqual(calls[3].args[0], [transport.sys.executable, "-I", "-B", "-"])
                 self.assertEqual([c.kwargs["timeout"] for c in calls], [16, 115, 42, 115])
-                self.assertNotIn(b"sudo", calls[0].kwargs["input"])
-                for invocation, permitted in zip(calls[1:], (True, False, False)):
+                self.assertIn(b"sudo cat dd timeout", calls[0].kwargs["input"])
+                for invocation, permitted in zip(calls[1:], (True, True, True)):
                     self.assertIn(f", allow_sudo={permitted})".encode(), invocation.kwargs["input"])
         active = transport.payload("T01", "first", ["first"], active={}, allow_sudo=True)
-        self.assertIn(b", allow_sudo=False)", active)
+        self.assertIn(b", allow_sudo=True)", active)
 
     def test_read_only_payload_propagates_only_inventory_options(self):
         imex = ["imex01", "imex02"]
@@ -288,3 +290,102 @@ class TransportTest(unittest.TestCase):
         with patch.object(transport.subprocess, "run", return_value=subprocess.CompletedProcess(
                 [], 0, json.dumps(record).encode(), b"")):
             self.assertEqual(transport.fetch(0, ["first"])["rows"][0]["status"], "UNKNOWN")
+
+
+class PrivilegedCollector(unittest.TestCase):
+    def setUp(self):
+        self.ctx = worker.Context("T02", "tray", ["tray"])
+        self.ctx.allow_sudo = True
+        self.ok = subprocess.CompletedProcess([], 0, b"evidence", b"")
+        self.denied = subprocess.CompletedProcess([], 1, b"", b"Operation not permitted")
+        self.challenge = subprocess.CompletedProcess([], 1, b"", b"sudo: a password is required")
+
+    def test_all_query_variants_cover_runtime_arguments(self):
+        variants = list(worker._READ_ONLY) + [
+            ("ethtool", "-S", "enp5s0f0np0"), ("ethtool", "-I", "--show-fec", "net0.2"),
+            ("ls", "-1", "/sys/class/infiniband/mlx5_1/ports"),
+            ("nvme", "smart-log", "/dev/nvme2", "-o", "json")]
+        self.assertIn(("nvidia-smi", "--query-gpu=" + checks.QUERY, "--format=csv,noheader,nounits"), variants)
+        for n, command in enumerate(variants):
+            with self.subTest(cmd=command), patch("subprocess.run", side_effect=[self.denied, self.ok]) as run:
+                rc, _ = self.ctx.cmd(f"test{n}", list(command))
+                self.assertEqual(rc, 0)
+                self.assertEqual(run.call_args.args[0][:3], ["/usr/bin/sudo", "-n", "--"])
+                self.assertTrue(worker._approved(run.call_args.args[0][3:]))
+
+    def test_rc_zero_restriction_and_sudo_result_are_filtered(self):
+        restricted = subprocess.CompletedProcess([], 0, b"<gpu>[Insufficient Permissions]</gpu>", b"")
+        result = subprocess.CompletedProcess([], 0, b"<gpu><processes>private</processes></gpu>", b"")
+        self.ctx.secret = b"private"
+        with patch("subprocess.run", side_effect=[restricted, self.challenge, result]) as run:
+            self.assertEqual(self.ctx.cmd("gpu_xml", ["nvidia-smi", "-q", "-x"]), (0, "<gpu><processes/></gpu>"))
+            self.assertEqual(run.call_args.kwargs["input"], b"private\n")
+            self.assertNotIn("private", str(run.call_args.args))
+            self.assertNotIn("private", str(run.call_args.kwargs["env"]))
+            self.assertNotIn("private", json.dumps(self.ctx.finish()))
+
+    def test_ipmi_last_alias_and_nvme_usage_can_hide_permission_error(self):
+        for command, diagnostic in [
+                ("ipmitool mc info", b"Could not open device at /dev/ipmi0 or /dev/ipmi/0: No such file or directory"),
+                ("nvme smart-log /dev/nvme0 -o json", b"/dev/nvme0: Permission denied\n--timeout=MS"),
+                ("devlink dev info", b"netlink error: Operation not permitted")]:
+            rc = 0 if command.startswith("devlink") else 1
+            outcome = subprocess.CompletedProcess([], rc, b"", diagnostic)
+            with patch("os.path.exists", return_value=True), patch("os.access", return_value=False), \
+                    patch("subprocess.run", side_effect=[outcome, self.ok]) as run:
+                self.assertEqual(self.ctx.cmd(command.split()[0], command.split()), (0, "evidence"))
+                self.assertEqual(run.call_count, 2)
+
+    def test_sysfs_authorization_is_attribute_specific(self):
+        for filename in ("devices/system/edac/mc/mc1/ue_count", "class/thermal/thermal_zone1/temp",
+                         "bus/pci/devices/0001:01:00.1/aer_dev_fatal", "class/hwmon/hwmon5/temp2_input",
+                         "class/infiniband/mlx5_2/ports/1/counters/port_rcv_errors",
+                         "class/nvme/nvme0/device/current_link_width", "class/net/eth1/carrier_down_count"):
+            path = "/sys/" + filename
+            with patch("builtins.open", side_effect=PermissionError(13, "denied")), \
+                    patch("subprocess.run", return_value=self.ok) as run:
+                self.assertEqual(self.ctx.read(path), "evidence")
+                self.assertEqual(run.call_args.args[0][-2:], ["/usr/bin/cat", path])
+        with patch("subprocess.run", side_effect=AssertionError):
+            for argv in (["/usr/bin/cat", "/sys/class/dmi/id/../product_serial"],
+                         ["/usr/bin/cat", "/etc/shadow"], ["/usr/bin/python3", "-c", "pass"],
+                         ["/usr/bin/nvidia-smi", "-pl", "500"], ["/usr/sbin/ethtool", "-S", "--help"],
+                         ["/usr/bin/ip", "link", "set", "eth1", "down"],
+                         ["/usr/bin/dd", "if=/dev/nvme1n1", "of=/dev/nvme2n1", "bs=4096", "count=1",
+                          "iflag=direct,nofollow,nonblock"]):
+                with self.assertRaises(PermissionError):
+                    self.ctx.sudo(argv, 2)
+
+    def test_imex_denied_cannot_be_replaced_by_matching_ssh_list(self):
+        self.ctx.hosts = [f"t{i}" for i in range(18)]
+        nodes = "Domain State: UP\n" + "\n".join(f"Node #{i} t{i} - READY" for i in range(18))
+        self.ctx.raw["gpu_imex_nodes"] = dict(rc=1, skip_reason="permission", skip_note="权限不足")
+        with patch.object(self.ctx, "cmd", side_effect=[(0, nodes), (1, "")]):
+            checks._imex(self.ctx)
+        self.assertEqual(self.ctx.rows[0]["status"], "UNKNOWN")
+        self.assertEqual(self.ctx.rows[0]["details"]["skip_reason"], "permission")
+
+    def test_unreferenced_denial_remains_visible(self):
+        from types import SimpleNamespace
+        module = SimpleNamespace(collect=lambda ctx: ctx.cmd("io_ipv4", ["ip", "-j", "-4", "addr", "show", "scope", "global"]))
+        with patch.object(self.ctx, "read", return_value=""), patch("subprocess.run", side_effect=[
+                self.denied, self.challenge, self.ok]):
+            data = worker.inspect(self.ctx, [module])
+        row, = [r for r in data["rows"] if r["device"] == "io_ipv4"]
+        self.assertEqual(row["status"], "UNKNOWN")
+        self.assertIn("sudo", row["summary"])
+
+    def test_optional_smi_permission_does_not_invalidate_inventory_or_gate(self):
+        def xml(field):
+            return f"<nvidia_smi_log><gpu><uuid>GPU-a</uuid>{field}</gpu></nvidia_smi_log>"
+        raw = xml("<power_smoothing>Insufficient Permissions</power_smoothing>"
+                  "<temperature><memory_temp>40 C</memory_temp></temperature>")
+        with patch("subprocess.run", return_value=subprocess.CompletedProcess([], 0, raw.encode(), b"")) as run:
+            for key in ("gpu_xml", "gate_initial_hbm", "pair_gate_hbm"):
+                self.assertEqual(self.ctx.cmd(key, ["nvidia-smi", "-q", "-x"]), (0, raw))
+            self.assertEqual(run.call_count, 3)
+        fabric = xml("<fabric><state>Insufficient Permissions</state></fabric>")
+        self.assertTrue(worker._xml_denied("gpu_xml", fabric))
+        self.assertFalse(worker._xml_denied("pair_gate_hbm", fabric))
+        for key in ("gpu_xml", "gate_initial_hbm"):
+            self.assertTrue(worker._xml_denied(key, xml("<temperature><memory_temp>Insufficient Permissions</memory_temp></temperature>")))
