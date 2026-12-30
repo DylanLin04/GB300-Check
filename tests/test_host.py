@@ -1,9 +1,12 @@
 """Synthetic host snapshots. No system probes are invoked."""
+import errno
 from pathlib import Path
+import subprocess
 import unittest
 from unittest.mock import patch
 
 from gb300 import extras as host
+from gb300 import worker
 
 
 class Context:
@@ -17,7 +20,7 @@ class Context:
         return self.files.get(path, "")
 
     def cmd(self, key, argv, seconds=4):
-        if key in self.calls or seconds > 6:
+        if key in self.calls or (seconds != 35 if key == "host_sdr" else seconds > 6):
             raise AssertionError(key)
         self.calls[key] = argv
         return self.commands.get(key, (127, ""))
@@ -110,6 +113,167 @@ Processor Information
             self.assertEqual(ctx.records["bmc", "FRU"][1]["devices"][0]["serial"], "SN-3")
             self.assertEqual(ctx.state("bmc", "controller"), "UNKNOWN")
 
+    def test_sdr_handles_normal_presence_and_unused_channels(self):
+        ctx = Context()
+        ctx.commands["host_sdr"] = (0, """CPU0 Temp | 10h | ok | 3.1 | 46 degrees C
+PSU1 Status | 11h | ok | 10.1 | Presence detected
+Disk Present | 12h | ok | 26.2 | Device Inserted/Presence Detected
+PSU2 | 13h | ok | 10.2 | Presence detected, No Failure detected
+Watchdog | 14h | ns | 7.1 | Event-Only
+DIMM A3 | 15h | ns | 8.1 | Disabled
+Spare | 16h | ns | 8.2 | No Reading
+Empty Slot | 17h | ok | 8.3 | """)
+        self.assertEqual(host._sdr(ctx), {"SDR 10h CPU0 Temp": 46})
+        state, details = ctx.records["bmc", "SDR"]
+        self.assertEqual(state, "PASS")
+        self.assertEqual(details["valid"], 4)
+        self.assertEqual(details["measured"], 1)
+        self.assertEqual(details["inactive"], ["Watchdog", "DIMM A3", "Spare", "Empty Slot"])
+        self.assertEqual(len(details["sensors"]), 8)
+
+    def test_discrete_presence_is_neither_an_alarm_nor_a_measurement(self):
+        rows = """PSU1 | 12h | ok | 10.1 | Presence detected
+Disk 1 | 13h | ok | 26.1 | Device Inserted/Presence detected
+DIMM A1 | 14h | ok | 8.1 | Entity Present
+DIMM A2 | 15h | ns | 8.2 | No reading
+DIMM A3 | 16h | ns | 8.3 | Disabled
+DIMM A4 | 17h | ns | 8.4 |
+Bay 2 | 18h | ok | 26.2 | Entity Absent
+CPU Event | 19h | ns | 3.1 | Event-Only"""
+        for value in ("", "0 RPM", "32 degrees C", "12.1 Volts", "5 Amps", "500 Watts", "1800 RPM"):
+            with self.subTest(value=value):
+                ctx = Context()
+                ctx.commands["host_sdr"] = (0, rows + (f"\nReading | 20h | ok | 1.1 | {value}" if value else ""))
+                host._sdr(ctx)
+                state, details = ctx.records["bmc", "SDR"]
+                measured = value not in ("", "0 RPM")
+                self.assertEqual(state, "PASS" if measured else "UNKNOWN")
+                self.assertEqual(details["measured"], int(measured))
+                self.assertEqual(len(details["inactive"]), 5)
+                self.assertEqual(details["alarms"], [])
+                self.assertEqual(details["unknown"], [])
+
+    def test_sdr_named_alarm_requires_assertion(self):
+        normal = "CPU1 | 10h | ok | 3.2 | 55 degrees C\n"
+        for key, value, expected in (
+            ("CPU Therm Trip", "State Asserted", "FAIL"), ("PSU1 Fault", "Assertion of state", "FAIL"),
+            ("GPU1 ALERT", "Asserted", "FAIL"), ("CPU0_PROCHOT", "State Asserted", "FAIL"),
+            ("PSU1 Fault", "State Deasserted", "PASS"), ("CPU Therm Trip", "Not Asserted", "PASS"),
+            ("GPU1 ALERT", "Deassertion of state", "PASS"), ("PSU1 Fault", "No fault detected", "PASS"),
+            ("CPU0", "No critical errors detected", "PASS"),
+            ("Disk Present", "State Asserted", "PASS"), ("PSU1", "Device Absent", "UNKNOWN"),
+            ("CPU0 Temp", "0 degrees C", "UNKNOWN"), ("Grace0 Temp", "-1 C", "UNKNOWN"),
+        ):
+            with self.subTest(key=key, value=value):
+                ctx = Context()
+                ctx.commands["host_sdr"] = (0, normal + f"{key} | 11h | ok | 3.1 | {value}")
+                host._sdr(ctx)
+                self.assertEqual(ctx.state("bmc", "SDR"), expected)
+
+    def test_ipmitool_diagnostics_and_empty_log_notice(self):
+        for rc, message, expected in (
+            (0, b"SEL has no entries\n", "PASS"), (0, b"SEL has no entries.\n", "PASS"),
+            (0, b"", "UNKNOWN"), (0, b"Error\nSEL has no entries\n", "UNKNOWN"),
+            (1, b"SEL has no entries\n", "UNKNOWN"),
+        ):
+            with self.subTest(rc=rc, message=message):
+                def run(argv, **kwargs):
+                    if argv[1] == "sel":
+                        return subprocess.CompletedProcess(argv, rc, b"", message)
+                    if argv[1] == "sdr":
+                        return subprocess.CompletedProcess(argv, 0, b"CPU0 Temp | 10h | ok | 3.1 | 46 degrees C",
+                                                           b"Get Sensor Reading command failed\n")
+                    return subprocess.CompletedProcess(argv, 127, b"", b"")
+                ctx = worker.Context("T01", "node01", [])
+                with patch.object(worker.subprocess, "run", side_effect=run):
+                    self.assertEqual(host._bmc(ctx), {})
+                rows = {r["device"]: r for r in ctx.rows}
+                self.assertEqual(rows["SEL"]["status"], expected)
+                self.assertEqual(rows["SDR"]["status"], "UNKNOWN")
+                self.assertTrue(rows["SDR"]["details"]["read_error"])
+
+    def test_only_full_sdr_gets_extended_command_timeout(self):
+        ctx = worker.Context("T01", "node01", [])
+        raw = b"CPU0 | 11h | ok | 3.1 | 46 degrees C"
+        with patch.object(worker.subprocess, "run", return_value=subprocess.CompletedProcess([], 0, raw, b"")) as run:
+            host._sdr(ctx)
+            self.assertEqual(run.call_args.kwargs["timeout"], 35)
+            ctx.cmd("host_sel", ["ipmitool", "sel", "list", "last", "32"], seconds=35)
+            self.assertEqual(run.call_args.kwargs["timeout"], 6)
+            ctx = worker.Context("T01", "node01", [])
+            ctx.deadline = worker.time.monotonic() + 2
+            host._sdr(ctx)
+            self.assertLessEqual(run.call_args.kwargs["timeout"], 2)
+            self.assertEqual(ctx.rows[0]["status"], "PASS")
+
+    def test_sdr_never_ignores_alarm_in_a_mixed_or_partial_reading(self):
+        for code, value in (("ok", "Presence detected, Failure detected"), ("ok", "No fault | Thermal Trip"),
+                            ("ok", "Presence Detected, Power Supply AC lost"), ("ok", "Alarm"),
+                            ("ok", "Leak detected"), ("ucr", "Disabled"), ("ns", "Fault")):
+            with self.subTest(code=code, value=value):
+                ctx = Context()
+                ctx.commands["host_sdr"] = (124, f"PSU1 | 11h | {code} | 10.1 | {value}")
+                host._sdr(ctx)
+                self.assertEqual(ctx.state("bmc", "SDR"), "FAIL")
+
+    def test_sdr_missing_critical_reading_no_data_or_timeout(self):
+        temp = "CPU1 | 11h | ok | 3.2 | 55 degrees C\n"
+        for rc, raw in ((0, ""), (0, "Watchdog | 01h | ns | 7.1 | Event-Only"),
+                        (0, temp + "CPU0 Temp | 12h | ns | 3.1 | No Reading"),
+                        (0, temp + "GPU2 Temp | 13h | ok | 3.3 | Disabled"),
+                        (0, temp + "PSU0 | 14h | ok | 10.1 | "),
+                        (0, temp + "truncated"), (124, temp)):
+            with self.subTest(rc=rc, raw=raw):
+                ctx = Context()
+                ctx.commands["host_sdr"] = (rc, raw)
+                self.assertFalse(host._sdr(ctx))
+                self.assertEqual(ctx.state("bmc", "SDR"), "UNKNOWN")
+
+    def test_temperature_distinguishes_unused_and_failed_channels(self):
+        for label, error, value, expected in (("", errno.ENODATA, "", "PASS"), ("CPU1", errno.ENODATA, "", "UNKNOWN"),
+                                              ("", errno.EIO, "", "UNKNOWN"), ("", None, "bad", "UNKNOWN"),
+                                              ("CPU1", None, "96000", "FAIL")):
+            with self.subTest(label=label, error=error, value=value):
+                ctx = Context()
+                ctx.files.update({"/h/name": "grace", "/h/temp1_label": "CPU0", "/h/temp1_input": "51000",
+                                  "/h/temp2_label": label, "/h/temp2_input": value})
+                ctx.raw = {"sysfs": {"/h/temp2_input": {"errno": error}}}
+                with patch.object(host, "_sysfs", side_effect=[[], [Path("/h/temp1_input"), Path("/h/temp2_input")]]):
+                    host._temperature(ctx)
+                self.assertEqual(ctx.state("cpu", "temperature"), expected)
+
+    def test_acpi_and_scmi_require_identifiable_cpu_temperature(self):
+        for label, key, value, expected, maximum in (
+            ("Board", "CPU0 Margin", 28, "UNKNOWN", None),
+            ("Board", "CPU0 Temp", 53, "PASS", 53),
+            ("CPU1", "CPU0 Temp", 53, "PASS", 61),
+            ("CPU1", "Grace 0 Die Temp", 96, "FAIL", 96),
+        ):
+            with self.subTest(label=label, key=key, value=value):
+                ctx = Context()
+                ctx.commands["host_sdr"] = (0, f"{key} | 11h | ok | 3.1 | {value} degrees C")
+                ctx.files.update({"/t/type": "acpitz", "/t/temp": "31000", "/h/name": "scmi_sensors",
+                                  "/h/temp1_input": "61000", "/h/temp1_label": label})
+                with patch.object(host, "_sysfs", side_effect=[[], [Path("/t")], [Path("/h/temp1_input")]]):
+                    host.collect(ctx)
+                state, details = ctx.records["cpu", "temperature"]
+                self.assertEqual(state, expected)
+                self.assertEqual(details["temperature_c"], maximum)
+                self.assertEqual(details["unassigned_c"]["t acpitz"], 31)
+
+    def test_cpu_related_board_and_air_readings_are_not_cpu_temperatures(self):
+        for name, label in (("scmi_sensors", "CPU0 Inlet"), ("cpu_temp", "Board"), ("grace", "Ambient"),
+                            ("acpitz", "CPU1 Outlet"), ("scmi_sensors", "CPU1 DIMM"), ("cpu", "VRM")):
+            with self.subTest(name=name, label=label):
+                ctx = Context()
+                ctx.files.update({"/h/name": name, "/h/temp1_label": label, "/h/temp1_input": "30000"})
+                with patch.object(host, "_sysfs", side_effect=[[], [Path("/h/temp1_input")]]):
+                    host._temperature(ctx)
+                state, details = ctx.records["cpu", "temperature"]
+                self.assertEqual(state, "UNKNOWN")
+                self.assertIsNone(details["temperature_c"])
+                self.assertEqual(list(details["unassigned_c"].values()), [30])
+
     def test_edac_thermal_and_pci(self):
         ctx = Context()
         ctx.files.update({"/test/mc0/ue_count": "4", "/test/mc0/ce_count": "0",
@@ -152,6 +316,31 @@ Processor Information
                 self.assertEqual(state, expected)
                 self.assertEqual(details["faults"], [addr] if expected == "FAIL" else [])
                 self.assertEqual(details["idle_bridge_ports"], [addr] if kind == "0604" else [])
+
+    def test_pcie_aer_unexposed_partial_and_faults(self):
+        first, second = "0000:09:00.0", "0000:10:00.0"
+        for scenario, expected in (("none", "SKIP"), ("some", "WARN"), ("permission", "UNKNOWN"),
+                                   ("invalid", "UNKNOWN"), ("fatal", "FAIL"), ("down", "FAIL")):
+            with self.subTest(scenario=scenario):
+                ctx = Context()
+                ctx.commands["host_pci"] = (0, f"{first} Device [0200]: Card\n{second} Device [0300]: BMC")
+                card = f"/sys/bus/pci/devices/{first}/"
+                bmc = f"/sys/bus/pci/devices/{second}/"
+                ctx.files.update({card + "current_link_width": "16", bmc + "current_link_width": "1"})
+                if scenario == "permission":
+                    ctx.raw = {"sysfs": {bmc + "aer_dev_fatal": {"errno": errno.EACCES}}}
+                if scenario == "invalid":
+                    ctx.files[bmc + "aer_dev_correctable"] = "invalid"
+                if scenario == "down":
+                    ctx.files.update({bmc + "current_link_width": "0", bmc + "max_link_width": "1"})
+                if scenario != "none":
+                    ctx.files[card + "aer_dev_correctable"] = "TOTAL_ERR_COR 0"
+                    ctx.files[card + "aer_dev_nonfatal"] = "TOTAL_ERR_NONFATAL 0"
+                    ctx.files[card + "aer_dev_fatal"] = "TOTAL_ERR_FATAL " + ("1" if scenario == "fatal" else "0")
+                host._pci(ctx)
+                state, details = ctx.records["pci", "PCIe-AER"]
+                self.assertEqual(state, expected)
+                self.assertIn(second, details["partial" if expected == "UNKNOWN" else "unavailable"])
 
     def test_package_list_and_os(self):
         ctx = Context()
