@@ -39,13 +39,16 @@ def parse(argv):
         formatter_class=argparse.RawTextHelpFormatter,
         description="""GB300 NVL72 整柜配置检查与单次功能验证
 
-现场只登录第一台计算托盘（T01）。以下命令只处理本地文件。
+现场只登录第一台计算托盘（T01）。主机检查直接在 Linux 裸机运行，无需容器镜像。
+普通账号可核对快照、出报告和打包。设备访问需单独授权，程序不会自动提权。
+以下命令只处理本地文件。
   bash run_gb300.sh --prepare          联网电脑制作离线包，把两个文件带到 T01
   bash run_gb300.sh --deploy           T01 解压并填好配置后，核对本柜资料
   bash run_gb300.sh --start            T01 读取机柜管理快照，记下测试编号
   bash run_gb300.sh --finish 测试编号  T01 按本次编号校验并打包结果
 
 仅有快照也可直接用 --start。只查快照时，整柜总评不会是 PASS。
+不支持、缺工具或权限不足的项目记为 SKIP。无法确认安全条件时，停止主动验证。
 需要连接设备时，先看 docs/测试详细手册.md 中的运行条件。""",
         epilog="""在交互终端执行 bash run_gb300.sh 可打开菜单。
 运行 bash run_gb300.sh --unit-test 可用模拟数据自检，无需连接设备。""")
@@ -170,7 +173,11 @@ def _bmc(path, hosts, ca):
     password = getpass.getpass("Redfish 口令（不回显）> ")
     def one(i):
         ctx = Context(preflight.TRAYS[i], hosts[i] if hosts else "", hosts)
-        redfish.collect(ctx,urls[i],user,password,ca or "")
+        try:
+            redfish.collect(ctx,urls[i],user,password,ca or "")
+        except Exception as exc:
+            # Never include exception text from an authenticated request.
+            ctx.add("redfish", "access", "UNKNOWN", f"带外采集异常 {type(exc).__name__}")
         return ctx.finish()
     with ThreadPoolExecutor(max_workers=3) as pool:
         yield from pool.map(one,range(18))
@@ -187,6 +194,8 @@ def _active(trays, rack, snapshot, site, folder, args):
     for i, tray in enumerate(trays):
         if not stop:
             stop = preflight.active_reason(rack, snapshot, trays)
+            if stop:
+                print("未继续主动验证", stop, flush=True)
         if stop:
             tray["rows"].append(dict(tray=tray["tray"], section="function", device="主动检查",
                                      summary=stop, status="SKIP", details={}, evidence=[]))
@@ -203,6 +212,7 @@ def _active(trays, rack, snapshot, site, folder, args):
         _save_tray(folder, tray)
         if any(r["status"] in ("UNKNOWN", "FAIL") or r["device"] == "stop" for r in response["rows"]):
             stop = tray["tray"] + " 功能未完整完成，停止后续主动验证"
+            print(stop, flush=True)
 
 
 def blocked(snapshot, rack):
@@ -278,8 +288,10 @@ def collect(args):
             preflight.coverage(rack, trays)
             own = rack.read("/proc/sys/kernel/random/boot_id").strip()
             first = preflight.index_rows(trays[0]["rows"]).get(("host", "boot_id"), {})
-            ok = bool(own) and own == first.get("details", {}).get("boot")
-            rack.add("rack", "T01", "PASS" if ok else "FAIL", "主控与首行相符" if ok else "无法确认主控为 T01")
+            remote = first.get("details", {}).get("boot")
+            state = "UNKNOWN" if not own or not remote else "PASS" if own == remote else "FAIL"
+            rack.add("rack", "T01", state, {"PASS": "主控与首行相符", "FAIL": "主控与首行启动标识不符",
+                                            "UNKNOWN": "缺少启动标识，无法确认主控为 T01"}[state])
         _active(trays, rack, snapshot, site, folder, args)
     _save_tray(folder, rack.finish())
     doc = dict(version=1, scope=scope, hosts=hosts, started=rack.started, finished=stamp(),
@@ -288,6 +300,9 @@ def collect(args):
                rows=rack.rows + [r for data in trays for r in data["rows"]])
     status = session.finalize(folder, doc)
     show_result(folder, status)
+    summary = report_gen.skip_summary(doc["rows"])
+    if summary:
+        print("已跳过", summary)
     command = f"bash run_gb300.sh --finish {number}"
     if folder.parent != REPO_ROOT / "reports":
         command += " --output " + shlex.quote(str(folder.parent))
