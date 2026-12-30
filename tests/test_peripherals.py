@@ -73,7 +73,7 @@ class PeripheralTest(unittest.TestCase):
         self.assertEqual(tray.rows["network", "mlx5_0:1"][1]["serial"], "SN0")
         self.assertEqual(len([a for a in tray.calls.values() if a[0] == "nvme"]), 3)
         for argv in tray.calls.values():
-            self.assertIn(argv[0], ("ls", "lsblk", "findmnt", "nvme", "lspci", "rdma", "devlink", "ethtool"))
+            self.assertIn(argv[0], ("ls", "lsblk", "findmnt", "nvme", "lspci", "rdma", "devlink", "ethtool", "ip"))
             if argv[0] == "nvme":
                 self.assertEqual(argv[1], "smart-log")
             if argv[0] == "ethtool":
@@ -107,7 +107,58 @@ class PeripheralTest(unittest.TestCase):
         del tray.files["/sys/class/infiniband/mlx5_5/ports/1/counters/link_downed"]
         peripherals.collect(tray)
         self.assertEqual([tray.rows["network", f"mlx5_{i}:1"][0] for i in range(6)],
-                         ["FAIL", "FAIL", "FAIL", "WARN", "UNKNOWN", "UNKNOWN"])
+                         ["UNKNOWN", "WARN", "FAIL", "WARN", "UNKNOWN", "UNKNOWN"])
+
+    def test_ipv4_requires_a_unique_live_pci_bound_port(self):
+        tray = Tray()
+        data = [dict(ifname=f"net{i}", flags=["UP", "LOWER_UP"], addr_info=[
+            dict(family="inet", scope="global", local=f"10.20.{i}.3", prefixlen=24)]) for i in range(6)]
+        data[1]["addr_info"].append(dict(data[1]["addr_info"][0], local="10.20.1.4"))
+        data[2]["addr_info"][0]["local"] = "10.20.2.255"
+        tray.files["/sys/class/net/net3/device/uevent"] = tray.files["/sys/class/net/net1/device/uevent"]
+        data[4]["flags"] = 3
+        tray.files["/sys/class/infiniband/mlx5_5/ports/1/state"] = "1: DOWN"
+        tray.out["io_ipv4"] = json.dumps(data)
+        peripherals.collect(tray)
+        self.assertEqual(tray.calls["io_ipv4"], ["ip", "-j", "-4", "addr", "show", "scope", "global"])
+        self.assertEqual([tray.rows["network", f"mlx5_{i}:1"][1]["ipv4_cidrs"] for i in range(6)],
+                         [["10.20.0.3/24"], [], [], [], [], []])
+
+    def test_duplicate_ipv4_and_bad_addresses_never_supply_a_target(self):
+        tray = Tray()
+        data = [dict(ifname=f"net{i}", flags=["UP"], addr_info=[
+            dict(family="inet", scope="global", local=addr, prefixlen=24)]) for i, addr in enumerate(
+                ["10.20.0.3", "10.20.0.3", "224.0.0.1", "127.0.0.9", "bad", "10.20.5.4"])]
+        data[5]["addr_info"][0]["tentative"] = True
+        tray.out["io_ipv4"] = json.dumps(data)
+        peripherals.collect(tray)
+        for i in range(6):
+            self.assertFalse(tray.rows["network", f"mlx5_{i}:1"][1]["ipv4_cidrs"])
+
+    def test_ip_query_problem_does_not_discard_network_inventory(self):
+        for malformed in (None, "truncated", "{}", "[null]", '[{"ifname":"net0","flags":3,"addr_info":[]}]'):
+            tray = Tray()
+            if malformed is not None:
+                tray.out["io_ipv4"] = malformed
+            peripherals.collect(tray)
+            self.assertEqual(tray.rows["network", "inventory"][0], "PASS")
+            port = tray.rows["network", "mlx5_1:1"][1]
+            self.assertFalse(port["ipv4_cidrs"])
+            self.assertTrue(port["ipv4_note"])
+
+    def test_unconnected_port_without_wiring_rules_remains_unconfirmed(self):
+        tray = Tray()
+        path = "/sys/class/infiniband/mlx5_5/ports/1/"
+        tray.files[path + "state"] = "1: DOWN"
+        tray.files[path + "phys_state"] = "2: Polling"
+        del tray.files[path + "rate"]
+        tray.out["io_rdma"] = tray.out["io_rdma"].replace(" netdev net5", "")
+        peripherals.collect(tray)
+        state, details = tray.rows["network", "mlx5_5:1"]
+        self.assertEqual(state, "UNKNOWN")
+        self.assertFalse(details["standby"])
+        self.assertEqual(tray.rows["network", "inventory"][0], "PASS")
+        self.assertEqual(tray.rows["network", "mlx5_4:1"][0], "PASS")
 
     def test_fec_alternate_and_ambiguous_topology(self):
         tray = Tray()
