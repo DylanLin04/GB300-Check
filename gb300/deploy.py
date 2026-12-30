@@ -1,6 +1,7 @@
 """T01 uses SSH to inspect each tray and, when requested, send verified offline tools."""
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
+import getpass
 import hashlib
 import json
 from pathlib import Path
@@ -10,6 +11,7 @@ import subprocess
 import sys
 import tarfile
 import tempfile
+import warnings
 
 from .worker import Context, stamp
 
@@ -40,7 +42,8 @@ def payload(tray, host, hosts, active=None, *, imex_hosts=None, imex_off=None, p
         source = (ROOT / (name + ".py")).read_text(encoding="utf-8")
         lines += [f"{name}=types.ModuleType('{name}')", f"exec(compile({source!r},'{name}.py','exec'),vars({name}))"]
     params = json.dumps([tray, host, hosts])
-    lines += [f"ctx=worker.Context(*json.loads({params!r}), allow_sudo={active is None and allow_sudo is True})"]
+    lines += [f"ctx=worker.Context(*json.loads({params!r}), allow_sudo={allow_sudo is True})",
+              "ctx.secret=globals().pop('_secret',b'')"]
     if active is None:
         options = json.dumps([imex_hosts or hosts, imex_off or [], port_rules or []])
         lines += [f"ctx.imex_hosts,ctx.imex_off,ctx.port_rules=json.loads({options!r})",
@@ -71,17 +74,31 @@ def _runtime_gap(rc, stderr):
     return None
 
 
-def fetch(index, hosts, local=False, active=None, **options):
+# Only a data frame on stdin can carry a password. The source, shell command and
+# environment are independent of user input. Length and line breaks are checked at entry.
+_READER = ("import sys; _secret=sys.stdin.buffer.readline(1026).rstrip(b'\\n'); "
+           "exec(compile(sys.stdin.buffer.read(),'<tray>','exec'))")
+
+
+def _framed(seconds):
+    return shlex.join(["timeout", "-k", "1", str(seconds), "python3", "-I", "-B", "-c", _READER])
+
+
+def fetch(index, hosts, local=False, active=None, *, secret=b"", **options):
     tray, host = f"T{index+1:02d}", hosts[index]
     seconds = 115 if active is None else 42
-    cmd = [sys.executable, "-I", "-B", "-"] if local else ssh_command(
-        host, f"timeout -k 1 {seconds-4} python3 -I -B -")
+    if local:
+        cmd = [sys.executable, "-I", "-B", *(["-c", _READER] if secret else ["-"])]
+    else:
+        cmd = ssh_command(host, _framed(seconds-4) if secret else f"timeout -k 1 {seconds-4} python3 -I -B -")
     ctx = Context(tray, host, hosts)
     section = "host" if active is None else "function"
     try:
-        source = payload(tray, host, hosts, active, allow_sudo=not local and active is None, **options)
+        source = payload(tray, host, hosts, active, allow_sudo=True, **options)
+        if secret:
+            source = secret + b"\n" + source
         p = subprocess.run(cmd, input=source, capture_output=True, timeout=seconds)
-        ctx.raw["transport"] = dict(rc=p.returncode, stderr=p.stderr.decode(errors="replace")[-2048:])
+        ctx.raw["transport"] = dict(rc=p.returncode, stderr="" if secret else p.stderr.decode(errors="replace")[-2048:])
         if p.returncode:
             gap = _runtime_gap(p.returncode, ctx.raw["transport"]["stderr"])
             if gap and active is None:
@@ -117,7 +134,8 @@ def fetch(index, hosts, local=False, active=None, **options):
 
 # Read only. Finding a library in the loader cache does not initialise a GPU.
 _PROBE = rb"""import sys, shutil, json, os, subprocess
-tools = ('lscpu lsblk findmnt ls uname dmesg getconf dpkg-query systemctl lspci nvme ip ethtool '
+os.environ['PATH'] = '/usr/sbin:/usr/bin:/sbin:/bin:' + os.environ.get('PATH', '')
+tools = ('sudo cat dd timeout lscpu lsblk findmnt ls uname dmesg getconf dpkg-query systemctl lspci nvme ip ethtool '
          'rdma devlink ipmitool dmidecode nvidia-smi nvidia-imex-ctl ping').split()
 
 def read(path):
@@ -237,6 +255,97 @@ def _preparation(results):
                 print(" ", name, "、".join(sorted(trays)))
 
 
+def _access(host, secret=b""):
+    source = (ROOT / "access.py").read_bytes() + b"\nimport json\nprint(json.dumps(check(_secret)))\n"
+    try:
+        proc = subprocess.run(ssh_command(host, _framed(10)), input=secret + b"\n" + source,
+                              capture_output=True, timeout=18)
+        if not proc.returncode:
+            data = json.loads(proc.stdout)
+            if (isinstance(data, dict) and re.fullmatch(r"[A-Za-z0-9_.@-]{1,128}", data.get("user", ""))
+                    and isinstance(data.get("gaps"), list) and all(isinstance(s, str) for s in data["gaps"])
+                    and type(data.get("password")) is bool and type(data.get("checked")) is int):
+                return data
+    except (OSError, TypeError, ValueError, subprocess.SubprocessError, RecursionError):
+        pass
+    return {"user": "", "gaps": ["权限预检未返回有效结果，请核对 SSH 和 Python"], "password": False, "checked": 0}
+
+
+def _password(prompt):
+    # Never fall back to an echoing stdin when the terminal cannot disable echo.
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", getpass.GetPassWarning)
+        try:
+            secret = getpass.getpass(prompt).encode()
+        except (getpass.GetPassWarning, EOFError, OSError):
+            print("当前终端无法安全输入密码，请在 T01 的交互终端重试。")
+            return None
+    return secret if len(secret) <= 1024 and not any(c in secret for c in (0, 10, 13)) else None
+
+
+def authorize(hosts, *, omit=(), local=False):
+    """No credentials in plans, environment, argv, saved sessions or management requests."""
+    if local:
+        from .access import check
+        probe = lambda host, secret=b"": check(secret)
+    else:
+        probe = _access
+    interactive = sys.stdin.isatty()
+    indexes = [i for i in range(len(hosts)) if f"T{i+1:02d}" not in omit]
+    secrets, groups = {}, {}
+    print("核对各托盘的 sudo 和设备访问权限。", flush=True)
+    with ThreadPoolExecutor(max_workers=3) as pool:
+        results = dict(zip(indexes, pool.map(probe, [hosts[i] for i in indexes])))
+        for i, row in results.items():
+            if row["password"]:
+                groups.setdefault(row["user"], []).append(i)
+        for user, group in groups.items():
+            print("以下托盘需要 sudo 密码，请先核对账号和地址。")
+            for i in group:
+                print(f"  T{i+1:02d} {user}@{hosts[i]}", flush=True)
+            if not interactive:
+                continue
+            def verified(i, row, secret):
+                results[i] = row
+                if row.get("authenticated") is True and row["user"] == user:
+                    secrets[hosts[i]] = secret
+                    return True
+                if not row["gaps"]:
+                    row["gaps"].append("未确认 sudo 授权，请核对账号和命令权限")
+                return False
+
+            prompt = ("以上托盘共用的 sudo 密码（不回显，密码不同请直接回车逐台输入）> "
+                      if len(group) > 1 else "此托盘的 sudo 密码（不回显）> ")
+            secret = _password(prompt)
+            if secret == b"" and len(group) > 1:
+                for i in group:
+                    individual = _password(f"T{i+1:02d} {user}@{hosts[i]} 的 sudo 密码（不回显）> ")
+                    if individual:
+                        verified(i, probe(hosts[i], individual), individual)
+                continue
+            if not secret:
+                continue
+            # Confirm the first target before using a shared password on the rest.
+            first = group[0]
+            if not verified(first, probe(hosts[first], secret), secret):
+                print(f"T{first+1:02d} 未确认授权，未向其余托盘发送密码。")
+                continue
+            checks = pool.map(lambda i: probe(hosts[i], secret), group[1:])
+            for i, row in zip(group[1:], checks):
+                verified(i, row, secret)
+    good = 0
+    for i, row in results.items():
+        gaps = row["gaps"]
+        if row["password"]:
+            gaps.append("需要 sudo 密码，请从交互终端重新执行 --deploy 并核对授权")
+        if not gaps:
+            good += 1
+        for note in gaps:
+            print(f"T{i+1:02d} 权限待处理  {note}", flush=True)
+    print(f"权限预检无已知缺项 {good}/{len(indexes)}", flush=True)
+    return secrets, good == len(indexes)
+
+
 def check_tools(hosts):
     """Probe all hosts. Missing optional tools and libraries affect only their own checks."""
     results = _profiles(hosts)
@@ -252,7 +361,8 @@ def check_tools(hosts):
     if min(complete, platform, libraries) < n:
         _preparation(results)
         print("可用 --start 继续检查。未执行的项目和原因见补测清单。")
-    return 0 if ready == n and all("arch" not in p or not _platform_gap(p) for p, _ in results) else 1
+    _, authorized = authorize(hosts)
+    return 0 if authorized and ready == n and all("arch" not in p or not _platform_gap(p) for p, _ in results) else 1
 
 
 def _stage(root, stream):
