@@ -7,9 +7,10 @@ import json
 import os
 from pathlib import Path
 import re
+import shlex
 import sys
 
-from . import deploy, media, power, preflight, rack as management, redfish, session, specs
+from . import deploy, media, power, preflight, rack as management, redfish, report_gen, session, specs
 from .worker import Context, stamp
 
 MODULES = tuple(specs.MODULE_META)
@@ -32,34 +33,55 @@ def normalize_ids(text):
 
 
 def parse(argv):
-    p = argparse.ArgumentParser(prog="bash run_gb300.sh", allow_abbrev=False,
-                                description="GB300 NVL72 整柜配置检查与单次功能验证")
-    mode = p.add_mutually_exclusive_group(required=True)
-    mode.add_argument("--prepare", action="store_true", help="校验程序文件并制作离线包")
+    p = argparse.ArgumentParser(
+        prog="bash run_gb300.sh", allow_abbrev=False, add_help=False,
+        usage="%(prog)s 操作 [选项]",
+        formatter_class=argparse.RawTextHelpFormatter,
+        description="""GB300 NVL72 整柜配置检查与单次功能验证
+
+首次操作先看 README.md。以下是默认流程，全程只处理本地文件。
+  bash run_gb300.sh --prepare          在准备电脑打包，把两个文件带到现场
+  bash run_gb300.sh --deploy           解压并填好配置后，在主控上核对文件
+  bash run_gb300.sh --start            读取机柜管理快照，记下测试编号
+  bash run_gb300.sh --finish 测试编号  在同一台主控上校验并打包该次结果
+
+仅有快照也可直接用 --start。只查快照时，整柜总评不会是 PASS。
+需要连接设备时，先看 docs/测试详细手册.md 中的运行条件。""",
+        epilog="""在交互终端执行 bash run_gb300.sh 可打开菜单。
+运行 bash run_gb300.sh --unit-test 可用模拟数据自检，无需连接设备。""")
+    actions = p.add_argument_group("每次选一项操作")
+    actions.add_argument("-h", "--help", action="help", help="查看用法并退出")
+    mode = actions.add_mutually_exclusive_group(required=True)
+    mode.add_argument("--prepare", action="store_true", help="打包本地程序，生成离线包和校验文件")
     mode.add_argument("--check-bundle", type=Path, nargs="?", const=REPO_ROOT.parent, metavar="DIR",
-                      help="验证离线包和 SHA256")
-    mode.add_argument("--deploy", "--check", action="store_true", help="核对清单和软件环境")
-    mode.add_argument("--check-local", action="store_true", help="仅检查当前工作站程序文件")
-    mode.add_argument("--start", action="store_true", help="新建会话，默认仅读管理快照")
-    mode.add_argument("--run", type=normalize_ids, metavar="00,01,02", help="指定检查模块")
-    mode.add_argument("module", nargs="?", type=normalize_ids, help="单个编号或模块名")
-    mode.add_argument("--management", action="store_true", help="仅读已有快照或带外管理信息")
-    mode.add_argument("--local", action="store_true", help="单托盘只读清点")
-    mode.add_argument("--rack", action="store_true", help="从 T01 清点 18 台主机")
-    mode.add_argument("--report", nargs="?", const="latest", metavar="SESSION", help="校验证据并重新出报告")
+                      help="核对离线包和 SHA256，默认在程序目录的上一级查找")
+    mode.add_argument("--deploy", "--check", action="store_true",
+                      help="检查配置。加 --powered-safe 才会检查 18 台主机的工具")
+    mode.add_argument("--check-local", action="store_true", help="只核对本机 Python 版本和程序文件")
+    mode.add_argument("--start", action="store_true", help="新建一次检查，默认只读本地管理快照")
+    mode.add_argument("--run", type=normalize_ids, metavar="00,03", help="选择模块，多个编号用英文逗号分隔。默认只读本地快照")
+    mode.add_argument("module", nargs="?", type=normalize_ids, metavar="ID", help="按编号选择模块，例如 bash run_gb300.sh 02")
+    mode.add_argument("--management", action="store_true", help="读取管理快照，或用 --redfish 查询 BMC")
+    mode.add_argument("--local", action="store_true", help="只读清点当前托盘，需 --powered-safe")
+    mode.add_argument("--rack", action="store_true", help="从 T01 清点 18 台主机，需 --powered-safe")
+    mode.add_argument("--report", nargs="?", const="latest", metavar="SESSION", help="校验原始记录并重新出报告，不打包")
     mode.add_argument("--pack", "--finish", nargs="?", const="latest", metavar="SESSION",
-                      help="按编号或会话目录汇总并打包，默认取最新会话")
-    mode.add_argument("--list", "-l", action="store_true", help="查看模块编号和结果目录")
-    p.add_argument("--check-only", action="store_true", help="仅预检，不安装软件")
-    p.add_argument("--snapshot", type=Path, help="机柜管理快照，默认 configs/rack_devices.json")
-    p.add_argument("--redfish", type=Path, metavar="URL_FILE", help="18 个 BMC HTTPS 地址")
-    p.add_argument("--ca-file", help="Redfish 私有 CA 文件")
-    p.add_argument("--site", type=Path, help="现场配置，默认 configs/site.json")
-    p.add_argument("--hosts", type=Path, help="T01 至 T18 地址，默认 configs/hosts.txt")
-    p.add_argument("--output", type=Path, default=Path(os.environ.get("REPORT_DIR", "reports")), help="报告根目录")
-    p.add_argument("--powered-safe", action="store_true", help="仅用于已获准安全运行的主机，允许只读清点")
-    p.add_argument("--functional", action="store_true", help="显式选用单次功能验证，仅整柜")
-    p.add_argument("--attended", action="store_true", help="确认厂商运行条件满足、联锁有效、现场持续监护")
+                      help="按测试编号或会话目录出报告并打包。\n省略时取最近一次有记录和校验清单的检查")
+    mode.add_argument("--list", "-l", action="store_true", help="查看模块编号、脚本和结果目录")
+    config = p.add_argument_group("配置与结果路径")
+    config.add_argument("--check-only", action="store_true", help="与 --deploy 一起使用。预检始终不会安装软件")
+    config.add_argument("--snapshot", type=Path, help="机柜管理快照，默认 configs/rack_devices.json")
+    config.add_argument("--redfish", type=Path, metavar="URL_FILE", help="只读查询 BMC，按托盘顺序提供 18 个 HTTPS 地址")
+    config.add_argument("--ca-file", help="与 --redfish 一起使用，指定受信任的 CA 证书")
+    config.add_argument("--site", type=Path, help="现场配置，默认 configs/site.json")
+    config.add_argument("--hosts", type=Path, help="T01 至 T18 的管理地址，默认 configs/hosts.txt")
+    config.add_argument("--output", type=Path, default=Path(os.environ.get("REPORT_DIR", "reports")),
+                        help="保存和查找检查记录的目录，默认 reports/，也可设置 REPORT_DIR")
+    host = p.add_argument_group("仅在获准运行主机时使用")
+    host.add_argument("--powered-safe", action="store_true", help="已获准安全运行。与 --start 或编号同用时清点 18 台主机")
+    host.add_argument("--functional", action="store_true", help="整柜只读清点后，满足条件才做单次功能验证")
+    host.add_argument("--attended", action="store_true",
+                      help="与 --functional 同用，确认符合厂商要求、联锁有效、\n全程有人监护")
     a = p.parse_args(argv)
     a.modules = list(a.run or a.module or MODULES)
     if a.check_only and not a.deploy:
@@ -87,10 +109,12 @@ def parse(argv):
         if getattr(a, name) is None and default.is_file():
             setattr(a, name, default)
     if a.management and not (a.snapshot or a.redfish):
-        p.error("请先准备 configs/rack_devices.json，或提供 --snapshot 或 --redfish")
+        p.error("找不到机柜管理快照。请填好 configs/rack_devices.json，或用 --snapshot 指定快照文件。"
+                "模板和带外查询方法见 docs/测试详细手册.md")
     if a.functional != a.attended or (a.functional and not (
             a.rack and a.site and a.snapshot and power.ACTIVE_MODULES.intersection(a.modules))):
-        p.error("单次功能验证需要整柜主机、现场配置、近期快照、功能模块及 --functional --attended")
+        p.error("单次功能验证需要整柜主机、现场配置、近期快照和至少一个功能模块。"
+                "请先核对手册中的运行条件，--functional 和 --attended 必须一起使用")
     return a
 
 
@@ -189,6 +213,19 @@ def blocked(snapshot, rack):
                    for r in rack.rows))
 
 
+def show_result(folder, status):
+    names = report_gen.output_names(folder)
+    print("整柜自动总评", status)
+    print({
+        "PASS": "本次检查通过。请对照交付清单复核型号、数量和版本。",
+        "WARN": "有待复核的告警。请按报告中的托盘号和部件查原始记录。",
+        "INCOMPLETE": "有项目未执行或证据不足。请看报告开头的缺项说明，不能据此认定整柜通过。",
+        "FAIL": "发现异常或配置不符。请先核对报告中的 FAIL 项和对应的原始记录。",
+    }[status])
+    print("总结报告", folder / names[0])
+    print("配置清册", folder / names[4])
+
+
 def collect(args):
     site = site_file(args.site)
     snapshot = _safe_json(args.snapshot)
@@ -204,7 +241,9 @@ def collect(args):
         folder = folder.with_name(folder.name + now.strftime("_%f"))
     folder.mkdir(parents=True, exist_ok=False, mode=0o700)
     (folder / "raw").mkdir(mode=0o700)
-    print("本次测试编号", folder.name[8:], "会话目录", folder, flush=True)
+    number = folder.name[8:]
+    print("本次测试编号", number)
+    print("会话目录", folder, flush=True)
     rack = Context("RACK", "", hosts)
     rack.raw.update(management=snapshot, baseline=site, specs=specs.load_specs())
     management.collect(rack, snapshot, site)
@@ -215,12 +254,20 @@ def collect(args):
         rack.add("function", "主动检查", "SKIP", note)
     elif args.management:
         if args.redfish:
+            print("只读查询 18 个 BMC，不登录计算托盘。请在本终端输入只读账号。", flush=True)
             for data in _bmc(args.redfish, hosts, args.ca_file):
                 preflight.compare(data["rows"], {"expected": site.get("expected", [])}, data["tray"])
                 _save_tray(folder, data)
                 trays.append(data)
+        else:
+            print("只读本地管理快照，未连接设备。", args.snapshot, flush=True)
         rack.add("function", "主动检查", "SKIP", "管理模式不登录计算托盘，不执行主机功能")
     else:
+        if args.local:
+            print("只读清点本机。报告中的 T01 为临时编号。", flush=True)
+        else:
+            print("从 T01 只读清点 18 台主机。", "通过安全检查后，按托盘依次做单次功能验证。"
+                  if args.functional else "本次不执行主动功能验证。", flush=True)
         with ThreadPoolExecutor(max_workers=3) as pool:
             for data in pool.map(lambda i: deploy.fetch(i, hosts, args.local), range(len(hosts))):
                 print(data["tray"], "只读记录", len(data["rows"]), flush=True)
@@ -240,7 +287,12 @@ def collect(args):
                rack_id=site.get("rack_id") or snapshot.get("rack_id") or "",
                rows=rack.rows + [r for data in trays for r in data["rows"]])
     status = session.finalize(folder, doc)
-    print("整柜自动总评", status, folder / f"GB300_NVL72_验收总结报告_{folder.name[8:]}.md")
+    show_result(folder, status)
+    command = f"bash run_gb300.sh --finish {number}"
+    if folder.parent != REPO_ROOT / "reports":
+        command += " --output " + shlex.quote(str(folder.parent))
+    print("核对报告后，在同一台主控的程序目录执行下面的命令打包本次结果。")
+    print(command)
     return {"PASS": 0, "WARN": 1, "INCOMPLETE": 1, "FAIL": 2}[status]
 
 
@@ -249,7 +301,8 @@ def find_session(target, output):
         candidates = [p for p in output.glob("session_*") if not p.is_symlink()
                       and (p / "run_data.json").is_file() and (p / "SHA256SUMS").is_file()]
         if not candidates:
-            raise ValueError("没有已完成的会话，请检查 REPORT_DIR")
+            raise ValueError(f"在 {output} 下未找到可用的检查记录。请核对 --output 或 REPORT_DIR，"
+                             "确认 session_编号 目录中有 run_data.json 和 SHA256SUMS")
         return max(candidates, key=lambda p: p.name)
     if re.fullmatch(r"[0-9]+(?:_[0-9]+)+", target):
         return output / ("session_" + target)
@@ -271,6 +324,13 @@ def check(args):
           "管理快照", "已读取" if args.snapshot else "未提供")
     if not args.powered_safe:
         print("仅核对本地文件，未连接托盘。")
+        if not hosts or not args.site:
+            missing = [name for name, path in (("hosts.txt", args.hosts), ("site.json", args.site)) if not path]
+            print(f"整柜预检缺少 {'、'.join(missing)}，请按手册填写 configs/ 下的对应文件。")
+        if args.snapshot:
+            print("如只核对管理快照，可用 --start 生成报告。未提供的资料会列为缺项。")
+        else:
+            print("如要离线核对机柜，请先准备 configs/rack_devices.json 或在 --start 后用 --snapshot 指定快照。")
         return 0 if hosts and args.site else 1
     if len(hosts) != 18:
         raise ValueError("请先准备 18 台托盘地址")
@@ -278,6 +338,7 @@ def check(args):
     management.collect(ctx, snapshot, site)
     if args.snapshot and blocked(snapshot, ctx):
         raise ValueError("现场状态未确认，未连接主机")
+    print("从 T01 通过 SSH 检查 18 台主机的 Python 和采集工具，不安装软件。", flush=True)
     return deploy.check_tools(hosts)
 
 
@@ -286,13 +347,19 @@ def main(argv=None):
     args = parse(argv)
     try:
         if args.list:
+            print("编号  脚本                    检查内容              结果目录前缀")
             for module in MODULES:
                 key, name = module.split("_", 1)
-                print(key, f"{key}_run_{name}.sh", specs.module_title(module), specs.module_dir_prefix(module))
+                script = f"{key}_run_{name}.sh"
+                title = specs.module_title(module)
+                width = 22 - sum(not char.isascii() for char in title)
+                print(f"{key}    {script:<24}{title:<{width}}{specs.module_dir_prefix(module)}")
+            print("\n示例  bash run_gb300.sh --run 00,03")
+            print("选中的模块共用一次只读清点。默认只读本地管理快照，不登录主机。")
             return 0
         if args.prepare:
             path = media.prepare(REPO_ROOT)
-            print("离线包已就绪", path, str(path) + ".sha256", sep="\n")
+            print("离线包已就绪，请把下面两个文件一起复制到现场主控。", path, str(path) + ".sha256", sep="\n")
             return 0
         if args.check_bundle:
             print("离线包校验通过", media.verify(args.check_bundle))
@@ -302,7 +369,12 @@ def main(argv=None):
         if args.report or args.pack:
             folder = find_session(args.report or args.pack, args.output)
             print("会话目录", folder)
-            print("整柜自动总评", session.replay(folder, bool(args.pack)))
+            status = session.replay(folder, bool(args.pack))
+            if args.pack:
+                print("压缩包校验通过。请核对下方整柜自动总评，回传时带上同一编号的 .tar.gz 和 .tar.gz.sha256。")
+            else:
+                print("原始记录校验通过，报告已重新生成。已有的交付包不会自动更新。")
+            show_result(folder, status)
             return 0
         if args.functional:
             import fcntl
