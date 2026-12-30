@@ -179,12 +179,12 @@ def _module_report(dest, key, doc, rows, pairs=None):
     metrics, details = [], []
     pair_fields = ("pair_id", "peer_tray", "peer_device", "role", "transport", "bytes", "verified")
     units = {"_mib": "MiB", "_gib": "GiB", "_c": "°C", "_w": "W", "_tb": "TB",
-             "_gts": "GT/s", "_gbps": "Gb/s", "page_size": "B", "bytes": "B"}
+             "_gts": "GT/s", "_gbps": "Gb/s", "page_size": "B", "bytes": "B", "watts": "W", "volts": "V"}
     addresses = {f"T{i:02d}": h for i, h in enumerate(doc.get("hosts", []), 1)}
     for r in rows:
         tray = r["tray"]
         by_tray[tray].append(r)
-        host = addresses.get(tray) or tray
+        host = addresses.get(tray) or r["details"].get("host") or tray
         detail = (tray, host, r["section"], r["device"], _status(r), r["summary"],
                   ", ".join(r.get("evidence", [])))
         if pairs:
@@ -198,7 +198,7 @@ def _module_report(dest, key, doc, rows, pairs=None):
                 name = "rack_w"
             unit = next((u for suffix, u in units.items() if name.endswith(suffix)), "")
             metrics.append((r["section"], host, r["device"], name, value, unit, _status(r),
-                            r["summary"], doc.get("started")))
+                            r["summary"], r["details"].get("captured_at") or doc.get("started")))
     trays = {t: report_gen.module_status(records, t in gaps) for t, records in sorted(by_tray.items())}
     title = specs.module_title(key)
     summary = dict(run=dest.name, module=key, module_title=title, session_id=_id(dest.parent),
