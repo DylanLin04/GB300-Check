@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# 只在 T01 填写 18 台托盘的管理地址。
+# 从 T01 的 configs 目录读取托盘和独立设备地址。
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 cd "$REPO_ROOT"
