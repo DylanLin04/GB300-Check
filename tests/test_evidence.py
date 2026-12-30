@@ -1,12 +1,100 @@
 """Check the transport boundary without running any subprocess."""
+from contextlib import redirect_stdout
+import io
+import json
 import subprocess
 import unittest
 from unittest.mock import patch
 
 from gb300 import deploy as transport
+from gb300 import worker, checks, disks
+from tests.test_peripherals import Tray
 
 
 class TransportTest(unittest.TestCase):
+    def test_tool_gaps_do_not_block_read_only_precheck(self):
+        hosts = [f"tray{i:02}" for i in range(1, 19)]
+        def fake(argv, **kwargs):
+            missing = ["nvme", "ipmitool"] if argv[-2] == "tray01" else []
+            return subprocess.CompletedProcess(argv, 0, json.dumps([[3, 9], missing]).encode(), b"")
+
+        log = io.StringIO()
+        with patch.object(transport.subprocess, "run", side_effect=fake), redirect_stdout(log):
+            self.assertEqual(transport.check_tools(hosts), 0)
+        self.assertIn("可运行采集程序 18/18，预检工具齐全 17/18", log.getvalue())
+        self.assertIn("nvme、ipmitool", log.getvalue())
+        with patch.object(transport.subprocess, "run", side_effect=FileNotFoundError()), redirect_stdout(log):
+            self.assertEqual(transport.check_tools(hosts), 1)
+        self.assertIn("可运行采集程序 0/18", log.getvalue())
+
+    def test_unsupported_interpreter_is_not_confused_with_ssh_failure(self):
+        for rc, diagnostic, status in [(78, b"", "SKIP"), (127, b"timeout: not found", "SKIP"),
+                                         (126, b"python3: Permission denied", "SKIP"),
+                                         (255, b"Permission denied (publickey)", "UNKNOWN")]:
+            with self.subTest(rc=rc), patch.object(transport.subprocess, "run",
+                    return_value=subprocess.CompletedProcess([], rc, b"", diagnostic)):
+                doc = transport.fetch(0, ["first"])
+                self.assertEqual(doc["rows"][0]["status"], status)
+                self.assertEqual(doc["raw"]["transport"]["rc"], rc)
+                if status == "SKIP":
+                    self.assertEqual(transport.fetch(0, ["first"], active={})["rows"][0]["status"], "UNKNOWN")
+
+    def test_command_skips_and_real_errors(self):
+        ctx = worker.Context("T01", "first", ["first"])
+        cases = [
+            (FileNotFoundError(), "missing_tool"), (PermissionError(), "permission"),
+            (subprocess.CompletedProcess([], 1, b"", b"operation not supported"), "unsupported"),
+            (subprocess.CompletedProcess([], 1, b"", b"Operation not permitted"), "permission"),
+            (subprocess.CompletedProcess([], 1, b"", b"Input/output error"), None),
+            (subprocess.TimeoutExpired(["cmd"], 1), None),
+            (subprocess.CompletedProcess([], 1, b"", b"I/O error\nOperation not supported"), None),
+        ]
+        for n, (outcome, reason) in enumerate(cases):
+            key = f"demo_{n}"
+            with patch.object(worker.subprocess, "run", side_effect=[outcome]):
+                ctx.cmd(key, ["tool"])
+            ctx.add("host", key, "UNKNOWN", "查询失败", evidence=key)
+            row = ctx.rows[-1]
+            self.assertEqual(row["status"], "SKIP" if reason else "UNKNOWN")
+            self.assertEqual(row["details"].get("skip_reason"), reason)
+            self.assertEqual(ctx.raw[key].get("skip_reason"), reason)
+        ctx.add("disk", "broken", "FAIL", "链路降级", evidence="demo_0")
+        self.assertEqual(ctx.rows[-1]["status"], "FAIL")
+        ctx.add("host", "mixed", "UNKNOWN", "采集不全", evidence=["demo_1", "demo_5"])
+        self.assertEqual(ctx.rows[-1]["status"], "UNKNOWN")
+
+    def test_command_absent_continues_to_network_and_kernel(self):
+        ctx = worker.Context("T01", "first", ["first"])
+        def denied(argv, **kwargs):
+            if argv[0] == "dmesg":
+                return subprocess.CompletedProcess(argv, 1, b"", b"read kernel buffer failed: Operation not permitted")
+            raise FileNotFoundError()
+        with patch.object(ctx, "read", return_value=""), patch.object(worker.subprocess, "run", side_effect=denied):
+            doc = worker.inspect(ctx, [checks, disks])
+        by = {(r["section"], r["device"]): r for r in doc["rows"]}
+        for key in (("gpu", "GPU清单"), ("fabric", "IMEX"), ("network", "inventory"), ("disk", "inventory")):
+            self.assertEqual(by[key]["status"], "SKIP")
+            self.assertIn("不支持", by[key]["summary"])
+        self.assertIn("权限不足", by["host", "kernel"]["summary"])
+        self.assertEqual(doc["raw"]["kernel_faults"]["rc"], 1)
+
+    def test_smart_permission_denied_preserves_independent_results(self):
+        ctx = worker.Context("T01", "first", ["first"])
+        tray = Tray()
+        def run(argv, **kwargs):
+            if argv[:2] == ["nvme", "smart-log"] and argv[2] == "/dev/nvme1":
+                return subprocess.CompletedProcess(argv, 1, b"", b"Permission denied")
+            if argv[0] == "nvme":
+                key = "io_smart_" + argv[2].split("/")[-1]
+            else:
+                key = dict(ls="io_nvme", lsblk="io_blocks", findmnt="io_root")[argv[0]]
+            return subprocess.CompletedProcess(argv, 0, tray.out[key].encode(), b"")
+        with patch.object(ctx, "read", side_effect=tray.read), patch.object(worker.subprocess, "run", side_effect=run):
+            disks._storage(ctx)
+        self.assertEqual([r["status"] for r in ctx.rows], ["PASS", "PASS", "SKIP", "PASS"])
+        self.assertIn("权限不足", ctx.rows[2]["summary"])
+        self.assertEqual(ctx.rows[2]["details"]["serial"], "S1")
+
     def test_transport_errors_are_recorded(self):
         for error in (subprocess.TimeoutExpired(["ssh"], 1), FileNotFoundError()):
             with patch.object(transport.subprocess, "run", side_effect=error):
@@ -24,7 +112,6 @@ class TransportTest(unittest.TestCase):
         self.assertIn(b"signal.alarm(36)", active)
 
     def test_probe_evidence_missing_downgraded(self):
-        import json
         record = dict(tray="T01", host="first", raw={}, started="t", finished="t",
                       rows=[dict(tray="T01", section="host", device="cpu", details={}, status="PASS",
                                  summary="ok", evidence=["lscpu"])])
