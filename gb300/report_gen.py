@@ -13,6 +13,7 @@ MEMORY = {"memory/node0", "memory/node1"}
 GPUS = {f"GPU{i}" for i in range(4)}
 NVME = re.compile(r"nvme/nvme(?:0|[1-9][0-9]*)n[1-9][0-9]*")
 ICMP = re.compile(r"icmp/(?!coverage$|lo$)[a-zA-Z0-9_][a-zA-Z0-9_.-]{0,14}")
+SKIP_REASONS = {"unsupported": "不支持", "missing_tool": "缺少工具", "permission": "权限不足"}
 
 
 def _optional(row):
@@ -21,6 +22,30 @@ def _optional(row):
     device = row.get("device")
     return device in ("nvcc", "ofed") or (
         device == "packages" and (row.get("details") or {}).get("optional") is True)
+
+
+def _skip_label(row):
+    if _status(row) == "SKIP":
+        reason = (row.get("details") or {}).get("skip_reason")
+        if isinstance(reason, str):
+            return SKIP_REASONS.get(reason)
+
+
+def skip_summary(rows):
+    """Count explicit causes only. Older sessions and safety skips keep their original notes."""
+    counts = Counter()
+    required = 0
+    for row in rows:
+        label = _skip_label(row)
+        if label:
+            counts[label] += 1
+            required += not _optional(row)
+    if not counts:
+        return ""
+    items = "，".join(f"{label} {counts[label]} 条" for label in SKIP_REASONS.values() if counts[label])
+    impact = (f"其中 {required} 条为必测项，整柜不能判为通过。" if required
+              else "以上均为选装项，不影响总评。")
+    return f"{items}。{impact}请在第 1 节 SKIP 中按托盘和部件核对原因及原始记录。"
 
 
 def _function_devices(rows):
@@ -122,8 +147,11 @@ def _issues(lines, rows):
         # Identical findings on multiple trays share one line. Keep log keys distinct.
         ref = "run_data.json" if not keys else ("raw/RACK.json" if source == "raw/RACK.json" else "raw/Txx.json")
         label = SECTIONS.get(r["section"], r["section"]) + ("（选装）" if _optional(r) else "")
-        findings[level, label, r["device"],
-                 r.get("summary", ""), ref, keys].append(r["tray"])
+        note = r.get("summary") or ""
+        reason = _skip_label(r)
+        if reason and reason not in note:
+            note = f"{reason}（{note}）" if note else reason
+        findings[level, label, r["device"], note, ref, keys].append(r["tray"])
     if not findings:
         lines.extend(["本次记录中没有异常或跳过项。请再核对上方总评和第 2 节的模块完成情况。", ""])
         return
@@ -236,6 +264,9 @@ def write_report(path, doc):
              f"- **模块记录**　{executed}/{len(modules)} 个模块有必测项记录，逐项结果见第 2 节。",
              f"- **型号、序列号和版本**　[{names[2]}]({names[2]})",
              "", "本报告只说明本次取得的配置、状态和已验证的功能。不能据此判断性能或持续运行能力。", ""]
+    skipped = skip_summary(rows)
+    if skipped:
+        lines += ["**跳过原因**　" + skipped, ""]
     if gaps:
         lines += ["**本次未确认的项目**", ""]
         lines.extend("- " + _md(gap) for gap in gaps)
