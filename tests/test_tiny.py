@@ -1,0 +1,105 @@
+"""模拟驱动和通信库。测试中不加载驱动或访问硬件。"""
+import contextlib
+import ctypes as c
+import io
+import json
+import os
+import unittest
+import uuid
+from unittest.mock import Mock, patch
+
+from tools import gpu_gemm_bench as tiny
+
+
+IDS = [f"GPU-00000000-0000-0000-0000-{i:012d}" for i in (10, 11, 12, 13)]
+
+
+def write(out, value, dtype=c.c_int):
+    c.cast(out, c.POINTER(dtype))[0] = value
+
+
+class TestTiny(unittest.TestCase):
+    def setUp(self):
+        stack = contextlib.ExitStack()
+        self.addCleanup(stack.close)
+        stack.enter_context(patch.dict(os.environ, {"GB300_ONCE_AUTHORIZED": "1"}, clear=True))
+        self.alarm = stack.enter_context(patch.object(tiny.signal, "alarm"))
+        stack.enter_context(patch.object(tiny.signal, "signal"))
+        self.cuda = Mock(spec=list(tiny.DRIVER) + list(tiny.MATRIX))
+        self.nccl = Mock(spec=list(tiny.NCCL))
+        self.load = stack.enter_context(patch.object(tiny, "_load", side_effect=lambda name, specs:
+            self.cuda if name == "libcuda.so.1" else self.nccl))
+        self.cuda.cuDeviceGetCount.side_effect = lambda out: write(
+            out, len(os.environ["CUDA_VISIBLE_DEVICES"].split(",")))
+        self.cuda.cuDeviceGet.side_effect = lambda out, i: write(out, i)
+        self.cuda.cuDeviceGetUuid_v2.side_effect = lambda out, i: c.memmove(out, uuid.UUID(IDS[i][4:]).bytes, 16)
+        self.cuda.cuDevicePrimaryCtxRetain.side_effect = lambda out, i: write(out, 200 + i, c.c_void_p)
+        self.cuda.cuMemAlloc_v2.side_effect = lambda out, size: write(out, 500, c.c_void_p)
+
+    def invoke(self, args, expected):
+        stream = io.StringIO()
+        with contextlib.redirect_stdout(stream):
+            self.assertEqual(tiny.main(args), expected)
+        self.alarm.assert_called_with(8)
+        self.assertEqual(len(stream.getvalue().splitlines()), 1)
+        result = json.loads(stream.getvalue())
+        self.assertEqual(result["status"], {0: "PASS", 1: "FAIL", 77: "SKIP"}[expected])
+        return result
+
+    def test_guards_before_loading(self):
+        for args in ([], ["other"], ["matrix", "0"], ["matrix", *IDS], ["nccl", *IDS[:3]],
+                     ["nccl", *IDS, IDS[0]], ["nccl", *IDS[:3], IDS[0].upper()],
+                     ["matrix", "GPU-00000000-0000-0000-0000-000000000000"]):
+            self.invoke(args, 77)
+        with patch.dict(os.environ, {"CUDA_VISIBLE_DEVICES": "0"}):
+            self.invoke(["matrix", IDS[0]], 77)
+        del os.environ["GB300_ONCE_AUTHORIZED"]
+        self.invoke(["matrix", IDS[0]], 77)
+        self.load.assert_not_called()
+
+    def test_uuid_mismatch_or_library_missing(self):
+        self.invoke(["matrix", IDS[1]], 77)
+        self.cuda.cuDevicePrimaryCtxRetain.assert_not_called()
+        self.load.side_effect = tiny.Unavailable("libcuda")
+        self.invoke(["matrix", IDS[1]], 77)
+
+    def test_matrix_exactly_one_launch(self):
+        def respond(out, ptr, size):
+            self.assertEqual(size, 48)
+            self.assertEqual(list(out[:8]), list(range(1, 9)))
+            out[8:] = [19, 22, 43, 50]
+        self.cuda.cuMemcpyDtoH_v2.side_effect = respond
+        self.invoke(["matrix", IDS[0]], 0)
+        self.cuda.cuLaunchKernel.assert_called_once()
+        self.assertEqual(self.cuda.cuLaunchKernel.call_args.args[1:8], (1, 1, 1, 4, 1, 1, 0))
+        self.cuda.cuMemFree_v2.assert_called_once()
+        self.cuda.cuDevicePrimaryCtxRelease_v2.assert_called_once()
+        self.nccl.ncclCommInitAll.assert_not_called()
+
+    def test_matrix_rejects_numerical_error(self):
+        self.invoke(["matrix", IDS[0]], 1)
+        self.cuda.cuLaunchKernel.assert_called_once()
+
+    def test_collective(self):
+        self.cuda.cuMemcpyDtoH_v2.side_effect = lambda out, ptr, size: write(out, 10)
+        self.invoke(["nccl", *IDS], 0)
+        self.assertEqual(self.nccl.ncclAllReduce.call_count, 4)
+        self.nccl.ncclGroupStart.assert_called_once()
+        self.nccl.ncclGroupEnd.assert_called_once()
+        for call in self.nccl.ncclAllReduce.call_args_list:
+            self.assertEqual(call.args[2:5], (1, 2, 0))
+        self.assertEqual(self.nccl.ncclCommDestroy.call_count, 4)
+        self.assertEqual(self.cuda.cuDevicePrimaryCtxRelease_v2.call_count, 4)
+        self.cuda.cuLaunchKernel.assert_not_called()
+
+    def test_collective_rejects_incomplete_result(self):
+        values = iter([10, 10, 9, 10])
+        self.cuda.cuMemcpyDtoH_v2.side_effect = lambda out, ptr, size: write(out, next(values))
+        self.invoke(["nccl", *IDS], 1)
+
+    def test_collective_cleanup_on_failure(self):
+        self.nccl.ncclAllReduce.side_effect = RuntimeError("错误")
+        self.invoke(["nccl", *IDS], 1)
+        self.nccl.ncclGroupEnd.assert_called_once()
+        self.assertEqual(self.nccl.ncclCommAbort.call_count, 4)
+        self.assertEqual(self.cuda.cuMemFree_v2.call_count, 4)
