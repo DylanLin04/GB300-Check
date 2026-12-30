@@ -1,10 +1,28 @@
-"""Read-only evidence capture on one tray. No shell, installation or privilege escalation."""
+"""Read-only evidence capture on one tray. Only fixed queries may retry via sudo."""
 import datetime as dt
 import errno
 import os
 import re
 import subprocess
 import time
+
+
+_READ_ONLY = {
+    ("dmidecode", "--type", "2,4,17"): "/usr/sbin/dmidecode",
+    ("ipmitool", "sdr", "elist", "all"): "/usr/bin/ipmitool",
+    ("ipmitool", "mc", "info"): "/usr/bin/ipmitool",
+    ("ipmitool", "fru", "print"): "/usr/bin/ipmitool",
+    ("ipmitool", "sel", "list", "last", "32"): "/usr/bin/ipmitool",
+    ("dmesg", "--color=never"): "/usr/bin/dmesg",
+}
+_SERIALS = {"/sys/class/dmi/id/" + name for name in ("product_serial", "board_serial", "chassis_serial")}
+
+
+def _approved_path(argv):
+    if (len(argv) == 5 and argv[:2] == ["nvme", "smart-log"] and argv[3:] == ["-o", "json"]
+            and re.fullmatch(r"/dev/nvme[0-9]+", argv[2])):
+        return "/usr/sbin/nvme"
+    return _READ_ONLY.get(tuple(argv))
 
 
 def stamp():
@@ -46,8 +64,9 @@ def _failure_note(entry):
 
 
 class Context:
-    def __init__(self, tray, host, hosts):
+    def __init__(self, tray, host, hosts, *, allow_sudo=False):
         self.tray, self.host, self.hosts = tray, host, hosts
+        self.allow_sudo = allow_sudo is True and os.geteuid() != 0
         self.raw, self.rows = {}, []
         self.started = stamp()
         self.deadline = time.monotonic() + 95
@@ -71,12 +90,23 @@ class Context:
         # Called only for kernel attributes and release metadata. Never log user files.
         if not (path.startswith(("/sys/", "/proc/")) or path == "/etc/os-release"):
             raise ValueError("不支持的清点路径")
+        start = time.monotonic()
         try:
             with open(path, errors="replace") as f:
                 text = f.read(65536)
             entry = {"text": text}
         except OSError as exc:
             text, entry = "", {"errno": exc.errno}
+            if self.allow_sudo and path in _SERIALS and exc.errno in (errno.EACCES, errno.EPERM):
+                remaining = min(self.deadline, start + 2) - time.monotonic()
+                if remaining > 0:
+                    retry = self._run("sysfs", ["/usr/bin/cat", path], remaining, sudo=True)
+                    entry = {"first_attempt": entry, "sudo": retry}
+                    if retry["rc"] == 0:
+                        text = retry["stdout"][:65536]
+                        entry["text"] = text
+                    else:
+                        entry["errno"] = exc.errno
         self.raw.setdefault("sysfs", {})[path] = entry
         return text
 
@@ -87,6 +117,24 @@ class Context:
         # Large in-band SDR tables over KCS/SSIF can take tens of seconds.
         sdr = key == "host_sdr" and argv == ["ipmitool", "sdr", "elist", "all"]
         remaining = min(seconds, 35 if sdr else 6, self.deadline - start)
+        entry = self._run(key, argv, remaining)
+        if self.allow_sudo and entry.get("skip_reason") == "permission":
+            path = _approved_path(argv)
+            left = remaining - (time.monotonic() - start)
+            if path and left > 0:
+                retry = self._run(key, [path, *argv[1:]], left, sudo=True)
+                retry["first_attempt"] = entry
+                entry = retry
+        self.raw[key] = entry
+        return entry["rc"], entry["stdout"]
+
+    @staticmethod
+    def _run(key, argv, remaining, *, sudo=False):
+        start = time.monotonic()
+        tool = os.path.basename(argv[0])
+        if sudo:
+            argv = ["/usr/bin/sudo", "-n", "--", *argv]
+        env = {"PATH": "/usr/sbin:/usr/bin:/sbin:/bin"} if sudo else os.environ
         out = err = ""
         error = None
         try:
@@ -94,7 +142,7 @@ class Context:
                 raise subprocess.TimeoutExpired(argv, 0)
             result = subprocess.run(argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                                     stderr=subprocess.PIPE, timeout=remaining,
-                                    env=dict(os.environ, LC_ALL="C", LANG="C", SYSTEMD_PAGER=""))
+                                    env=dict(env, LC_ALL="C", LANG="C", SYSTEMD_PAGER=""))
             rc, out, err = result.returncode, result.stdout, result.stderr
         except subprocess.TimeoutExpired as exc:
             rc, out, err = 124, exc.output or b"", b"timeout"
@@ -104,7 +152,7 @@ class Context:
         decode = lambda s: s.decode("utf-8", errors="replace") if isinstance(s, bytes) else s
         out, err = decode(out), decode(err)
         # Keep fault codes but do not collect unrelated kernel logs, PIDs or process names.
-        if key == "kernel_faults":
+        if key == "kernel_faults" or tool == "dmesg":
             out = "\n".join(re.sub(r"(?i)\b(pid|name|process)\s*[=:].*", "[redacted]", s)
                             for s in out.splitlines() if re.search(
                                 r"NVRM: Xid|NVRM: SXid|PCIe Bus Error|AER:.*(?:Uncorrected|Fatal)|GHES.*Hardware Error|EDAC .*\bUE\b|Hardware Error\]?:|uncorrected hardware error", s, re.I))
@@ -112,12 +160,14 @@ class Context:
             out = re.sub(r"<processes>.*?(?:</processes>|$)", "<processes/>", out, flags=re.S)
         if len(out) > 2_000_000 or len(err) > 65536:
             out, err, rc = out[:2_000_000], err[:65536] + " [truncated]", 125
-        self.raw[key] = {"at": stamp(), "args": argv, "rc": rc, "stdout": out, "stderr": err,
-                         "seconds": round(time.monotonic()-start, 3)}
-        reason = _unavailable(argv[0], rc, err, out, error)
+        entry = {"at": stamp(), "args": argv, "rc": rc, "stdout": out, "stderr": err,
+                 "seconds": round(time.monotonic()-start, 3)}
+        reason = _unavailable(tool, rc, err, out, error)
+        if sudo and rc not in (0, 124, 125) and (error or re.search(r"^sudo:", err, re.M)):
+            reason = "permission", f"权限不足，sudo -n 无法执行 {tool}，请核对安装状态和授权"
         if reason:
-            self.raw[key].update(skip_reason=reason[0], skip_note=reason[1])
-        return rc, out
+            entry.update(skip_reason=reason[0], skip_note=reason[1])
+        return entry
 
     def finish(self):
         return dict(tray=self.tray, host=self.host, started=self.started,
