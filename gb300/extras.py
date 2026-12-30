@@ -439,7 +439,7 @@ def collect(ctx):
     def section(name, fn, *args):
         try:
             return fn(ctx, *args)
-        except (OSError, ValueError, IndexError, TypeError, KeyError) as exc:
+        except Exception as exc:
             ctx.add(name, fn.__name__, "UNKNOWN", f"采集或解析不完整，{type(exc).__name__}")
 
     section("cpu", _record_cpu)
