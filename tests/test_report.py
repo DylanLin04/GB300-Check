@@ -1,11 +1,14 @@
 """Synthetic tests for conservative reporting and asset export."""
+from contextlib import redirect_stdout
 import csv
+import io
+import tarfile
 import json
 from pathlib import Path
 import tempfile
 import unittest
 
-from gb300 import report_gen as report
+from gb300 import report_gen as report, session as evidence
 
 
 def row(tray, section, device, status="PASS", **fields):
@@ -39,6 +42,109 @@ class TestReport(unittest.TestCase):
         text = (self.path / self.names[0]).read_text(encoding="utf-8")
         self.assertIn(status, text)
         return status, text
+
+    def checklist(self):
+        with (self.path / self.names[5]).open(encoding="utf-8-sig", newline="") as fp:
+            return list(csv.DictReader(fp))
+
+    def test_retest_rows_distinguish_skip_error_and_failure(self):
+        doc = session()
+        for r in doc["rows"]:
+            if r["tray"] in ("T02", "T03") and r["device"] == "NCCL":
+                r.update(status="SKIP", summary="未找到 libnccl.so.2", details={"skip_reason": "missing_tool"},
+                         evidence=["functional/once_NCCL"])
+        doc["rows"] = [r for r in doc["rows"] if (r["tray"], r["device"]) != ("T08", "nvme/nvme0n1")]
+        doc["rows"] += [
+            dict(row("T05", "host", "sysfs", "SKIP", skip_reason="permission"), summary="无法读取系统属性"),
+            dict(row("T06", "gpu", "GPU0", "FAIL"), summary="结果不符"),
+            dict(row("T08", "disk", "nvme0", "UNKNOWN"), summary="采集超时"),
+            dict(row("T08", "function", "nvme/nvme0n1", "SKIP", skip_reason="prerequisite"),
+                 summary="无法核实盘的身份"),
+            row("T10", "network", "mlx5_1:1", "WARN"),
+            row("T11", "software", "nvcc", "SKIP"),
+        ]
+        verdict, text = self.run_report(doc)
+        self.assertEqual(verdict, "FAIL")
+        self.assertIn(self.names[5], text)
+        entries = self.checklist()
+        self.assertEqual([e["处理类别"] for e in entries],
+                         ["未执行", "未执行", "未执行", "未通过", "证据不足", "未执行", "告警", "选装"])
+        self.assertEqual(entries[1]["主机"], "h3")
+        self.assertEqual(entries[1]["模块"], "02_comm_nvlink")
+        self.assertEqual(entries[1]["证据文件"], "raw/T03.json")
+        self.assertEqual(entries[1]["证据键"], "functional/once_NCCL")
+        self.assertIn("批准版本", entries[1]["建议处理"])
+        self.assertIn("权限不足", entries[2]["原因"])
+        self.assertIn("前置条件", entries[5]["原因"])
+        for entry in entries:
+            index = int(entry["原始记录"].split("/")[-1])
+            source = doc["rows"][index]
+            self.assertEqual(entry["托盘"], source["tray"])
+            self.assertEqual(entry["状态"], source["status"])
+            self.assertIn(source["summary"], entry["原因"])
+        summary = report.retest_summary(self.path)
+        for message in ("未执行 4 条", "证据不足 1 条", "未通过 1 条", "告警 1 条", "选装 1 条", "T02、T03",
+                        "NCCL", "libnccl.so.2", "T08", "采集超时", "结果不符"):
+            self.assertIn(message, summary)
+
+    def test_retest_scope_and_absent_records(self):
+        doc = session()
+        self.assertEqual(self.run_report(doc)[0], "PASS")
+        self.assertEqual(self.checklist(), [])
+        self.assertIn("没有缺项", report.retest_summary(self.path))
+        doc.update(modules=["01_gpu"], selected_trays=["T02"])
+        doc["rows"] = [r for r in doc["rows"] if r["section"] != "function"
+                       or r["tray"] == "T02" and r["device"] in ("GPU0", "GPU2", "GPU3")]
+        doc["rows"].append(dict(row("T07", "function", "主动检查", "SKIP"), summary="不在本次范围"))
+        self.assertEqual(self.run_report(doc)[0], "INCOMPLETE")
+        entries = self.checklist()
+        self.assertTrue(all(e["处理类别"] == "范围说明" for e in entries))
+        self.assertTrue(any(e["托盘"] == "T02" and "GPU1" in e["原因"] for e in entries))
+        self.assertTrue(any("未选择 00_env" in e["原因"] for e in entries))
+        self.assertTrue(any(e["托盘"] == "T07" and e["状态"] == "SKIP" for e in entries))
+        self.assertNotIn("T07 功能覆盖不完整", report.retest_summary(self.path))
+        doc.update(active=False, selected_trays=None)
+        self.run_report(doc)
+        self.assertTrue(all(e["处理类别"] == "范围说明" for e in self.checklist()))
+        self.assertIn("未启用单次功能验证", report.retest_summary(self.path))
+
+    def test_retest_console_is_bounded_and_csv_retains_all_items(self):
+        doc = session()
+        for i in range(9):
+            doc["rows"].append(dict(row("T05", "host", "item" + str(i), "UNKNOWN"),
+                                    summary="  =1\n\x1b[4m" + "超时" * 100))
+        self.run_report(doc)
+        entries = self.checklist()
+        self.assertEqual(len(entries), 9)
+        self.assertTrue(all(r["原因"].startswith("'") for r in entries))
+        output = report.retest_summary(self.path)
+        self.assertNotIn("\x1b", output)
+        self.assertIn("另有 3 组", output)
+        self.assertIn("详见补测清单", output)
+
+    def test_retest_list_regenerated_and_packed_from_verified_evidence(self):
+        self.path.mkdir()
+        (self.path / "raw").mkdir()
+        source = self.path / "raw" / "RACK.json"
+        source.write_text("{}", encoding="utf-8")
+        doc = dict(version=1, scope="management", active=False,
+                   rows=[dict(row("RACK", "management", "manual/fru", "UNKNOWN"), summary="缺少凭证编号")])
+        self.assertEqual(evidence.finalize(self.path, doc), "INCOMPLETE")
+        checklist = self.path / self.names[5]
+        original = checklist.read_bytes()
+        self.assertIn("缺少凭证编号", report.retest_summary(self.path))
+        checklist.write_text("批注", encoding="utf-8")
+        self.assertEqual(evidence.replay(self.path), "INCOMPLETE")
+        self.assertEqual(checklist.read_bytes(), original)
+        checklist.unlink()
+        with redirect_stdout(io.StringIO()):
+            self.assertEqual(evidence.replay(self.path, pack=True), "INCOMPLETE")
+        with tarfile.open(evidence.delivery_path(self.path), "r:gz") as archive:
+            packed = archive.extractfile(self.path.name + "/" + checklist.name)
+            self.assertEqual(packed.read(), original)
+        source.write_text('{"unexpected":true}', encoding="utf-8")
+        with self.assertRaises(ValueError):
+            evidence.replay(self.path, pack=True)
 
     def test_precedence_and_scope(self):
         doc = session()
@@ -202,7 +308,8 @@ class TestReport(unittest.TestCase):
         self.assertEqual({p.name for p in self.path.iterdir()}, set(self.names))
         self.assertEqual(self.names[:2], ["GB300_NVL72_验收总结报告_20261230_120000." + ext
                                           for ext in ("md", "txt")])
-        self.assertEqual(self.names[2:], ["GB300_NVL72_软硬件配置与版本清册_20261230_120000." + ext
+        self.assertEqual(self.names[5], "GB300_NVL72_补测清单_20261230_120000.csv")
+        self.assertEqual(self.names[2:5], ["GB300_NVL72_软硬件配置与版本清册_20261230_120000." + ext
                                           for ext in ("md", "json", "csv")])
         plain = (self.path / self.names[1]).read_text(encoding="utf-8")
         for output in (text, plain):
