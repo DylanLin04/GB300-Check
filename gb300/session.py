@@ -231,7 +231,7 @@ def _generate(folder, doc):
             dest.mkdir(mode=0o700)
             _module_report(dest, key, doc, grouped[key])
             if key == "00_env":
-                for src, name in zip(report_gen.output_names(stage)[2:], INVENTORY):
+                for src, name in zip(report_gen.output_names(stage)[2:5], INVENTORY):
                     shutil.copyfile(stage / src, dest / name)
         _archives(folder, stage, modules, grouped)
         for prefix in modules.values():
