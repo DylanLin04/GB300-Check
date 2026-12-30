@@ -89,7 +89,7 @@ def parse(argv):
     deploy_mode = config.add_mutually_exclusive_group()
     deploy_mode.add_argument("--check-only", action="store_true", help="与 --deploy 一起使用，仅预检")
     deploy_mode.add_argument("--plan-tools", action="store_true", help="配合 --deploy --powered-safe，在 18 台上预演补装，不安装")
-    deploy_mode.add_argument("--install-tools", action="store_true", help="配合 --deploy --powered-safe，按管理员授权逐台离线补装")
+    deploy_mode.add_argument("--install-tools", action="store_true", help="配合 --deploy --powered-safe，获准后逐台离线补装")
     config.add_argument("--snapshot", type=Path, help="机柜管理快照或分项导出目录，默认 configs/rack_devices.json")
     config.add_argument("--export-bmc", type=Path, metavar="FILE", help="带外查询后另存 BMC 与 FRU 实采数据，供分项合并")
     config.add_argument("--redfish", type=Path, metavar="URL_FILE", help="只读查询 BMC，按托盘顺序提供 18 个 HTTPS 地址")
@@ -102,7 +102,7 @@ def parse(argv):
     host.add_argument("--powered-safe", action="store_true", help="已获准安全运行。与 --start 或编号同用时清点 18 台主机")
     host.add_argument("--functional", action="store_true", help="整柜只读清点后，满足条件才做单次功能验证")
     host.add_argument("--attended", action="store_true",
-                      help="与 --functional 同用，确认符合厂商要求、联锁有效、\n全程有人监护")
+                      help="与 --functional 同用，确认符合厂商要求、联锁有效、\n全程人工监护")
     host.add_argument("--trays", type=tray_ids, metavar="T01,T03", help="只对指定托盘做单次验证，可用 T01-T17。仍核对整柜安全条件")
     a = p.parse_args(argv)
     if a.trays and not a.functional:
@@ -467,7 +467,7 @@ def collect(args):
                 return deploy.fetch(i, hosts, args.local, **opts)
             except Exception as exc:
                 # Isolation is limited to read-only workers. Keep interrupts
-                # and any errors writing the evidence visible to the operator.
+                # and any errors writing the evidence visible.
                 ctx = Context(slot, hosts[i], hosts)
                 ctx.add("host", "transport", "UNKNOWN", f"只读采集异常 {type(exc).__name__}，请核查该托盘")
                 return ctx.finish()
