@@ -1,0 +1,269 @@
+"""Bounded GET-only inventory for one already powered Redfish controller."""
+import base64
+import collections
+import http.client
+import ipaddress
+import json
+import re
+import ssl
+import threading
+import time
+from urllib.parse import urlsplit
+
+MAX_REQUESTS = 48
+TIME_LIMIT = 12
+MAX_BYTES = 256 * 1024
+ROOT = "/redfish/v1/"
+LIMITS = {"Managers": 2, "Systems": 2, "Processors": 4, "Memory": 12, "Storage": 4,
+          "Drives": 6, "NetworkInterfaces": 6, "PCIeDevices": 10, "Chassis": 2}
+CHILDREN = {"Systems": ("Processors", "Memory", "Storage", "NetworkInterfaces", "PCIeDevices", "Chassis"),
+            "Chassis": ("Drives", "PCIeDevices"), "Storage": ("Drives",)}
+KEYS = {"Id": "id", "Model": "model", "Manufacturer": "manufacturer", "SerialNumber": "serial",
+        "PartNumber": "part_number", "FirmwareVersion": "firmware", "BiosVersion": "bios",
+        "PowerState": "power_state", "TotalCores": "cores", "ProcessorType": "processor_type",
+        "CapacityMiB": "capacity_mib", "MemoryDeviceType": "memory_type", "CapacityBytes": "capacity_bytes",
+        "MediaType": "media_type", "Protocol": "protocol", "Revision": "revision",
+        "OperatingSpeedMhz": "speed_mhz", "DeviceType": "device_type"}
+
+
+class _Stop(Exception):
+    pass
+
+
+class _Unavailable(Exception):
+    pass
+
+
+def _origin(url):
+    if not isinstance(url, str) or not re.fullmatch(r"https://[A-Za-z0-9.:\[\]-]+/?", url):
+        raise ValueError
+    parsed = urlsplit(url)
+    name = parsed.hostname
+    if not name or parsed.netloc.endswith(":") or parsed.port == 0:
+        raise ValueError
+    if ":" in name:
+        ipaddress.IPv6Address(name)
+        if parsed.netloc != f"[{name}]" and parsed.netloc != f"[{name}]:{parsed.port}":
+            raise ValueError
+    elif not all(re.fullmatch(r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?", label)
+                 for label in name.split(".")):
+        raise ValueError
+    return name, parsed.port or 443
+
+
+def _path(ref, origin, kind, member):
+    """Only standard inventory collections and their direct members."""
+    uri = ref.get("@odata.id") if isinstance(ref, dict) else None
+    if not isinstance(uri, str) or len(uri) > 512 or not re.fullmatch(r"[A-Za-z0-9._~:/\[\]-]+", uri):
+        raise ValueError
+    if uri.startswith("https://"):
+        parsed = urlsplit(uri)
+        if _origin("https://" + parsed.netloc) != origin:
+            raise ValueError
+        uri = parsed.path
+    if not uri.startswith(ROOT):
+        raise ValueError
+    tokens = uri[len(ROOT):].removesuffix("/").split("/")
+    if len(tokens) > 6 or len(tokens) % 2 != (0 if member else 1):
+        raise ValueError
+    if tokens[0] not in ("Systems", "Managers", "Chassis") or tokens[::2][-1] != kind:
+        raise ValueError
+    for index in range(2, len(tokens), 2):
+        if tokens[index] not in CHILDREN.get(tokens[index-2], ()):
+            raise ValueError
+    for token in tokens[1::2]:
+        if not re.fullmatch(r"[A-Za-z0-9_~.-]{1,128}", token) or token.lower() in (".", "..", "actions", "oem"):
+            raise ValueError
+    return ROOT + "/".join(tokens)
+
+
+def _safe_fields(doc, secrets):
+    def clean(value, number=False):
+        if number:
+            return value if type(value) is int and 0 <= value < 2**80 else None
+        if isinstance(value, str) and 0 < len(value.strip()) <= 160 and value.isprintable():
+            value = value.strip()
+            if value.lower() in ("unknown", "n/a", "none", "not available"):
+                return None
+            if any(s and (s == value or (len(s) >= 4 and s in value)) for s in secrets):
+                return None
+            return value
+        return None
+
+    numeric = {"cores", "capacity_mib", "capacity_bytes", "speed_mhz"}
+    fields = {name: clean(doc.get(key), name in numeric) for key, name in KEYS.items()}
+    state = doc.get("Status")
+    if isinstance(state, dict):
+        for key, name in (("State", "state"), ("Health", "health"), ("HealthRollup", "rollup")):
+            fields[name] = clean(state.get(key))
+    return {key: value for key, value in fields.items() if value is not None}
+
+
+def _status(kind, data):
+    health = {data.get("health"), data.get("rollup")}
+    if health & {"Critical", "Error"}:
+        return "FAIL"
+    if "Warning" in health or data.get("state") == "StandbyOffline":
+        return "WARN"
+    if data.get("health") != "OK" or health - {None, "OK"}:
+        return "UNKNOWN"
+    if data.get("state") not in ("Enabled", "StandbySpare"):
+        # Disabled and unavailable resources may be normal with the host off.
+        return "UNKNOWN"
+    if not (data.get("model") or data.get("part_number")):
+        return "UNKNOWN"
+    if kind in ("Systems", "Chassis", "Memory", "Drives") and not data.get("serial"):
+        return "UNKNOWN"
+    if kind == "Managers" and not data.get("firmware"):
+        return "UNKNOWN"
+    if kind == "Systems" and data.get("power_state") not in ("Off", "On"):
+        return "UNKNOWN"
+    return "PASS"
+
+
+def _walk(rows, url, user, password, ca_file, end):
+    origin = _origin(url)
+    if not user or not password or ":" in user or not user.isprintable() or not password.isprintable():
+        raise ValueError
+    key = base64.b64encode((user + ":" + password).encode()).decode("ascii")
+    context = ssl.create_default_context(cafile=ca_file or None)
+    conn = http.client.HTTPSConnection(*origin, timeout=2, context=context)
+    seen, kinds = set(), set()
+    counts = collections.Counter()
+    pending = collections.deque()
+
+    def budget():
+        remaining = end - time.monotonic()
+        if remaining <= 0:
+            raise _Stop("达到单机时间上限")
+        conn.timeout = min(2, remaining)
+        if conn.sock is not None:
+            conn.sock.settimeout(conn.timeout)
+
+    def get(path):
+        if len(seen) >= MAX_REQUESTS:
+            raise _Stop("达到单机请求上限")
+        seen.add(path)
+        budget()
+        if conn.sock is None:
+            conn.connect()
+        budget()
+        conn.request("GET", path, headers={"Accept": "application/json", "Authorization": "Basic " + key})
+        response = conn.getresponse()
+        try:
+            if response.status in (401, 403):
+                raise _Stop("认证失败或只读权限不足，已停止")
+            if response.status != 200:
+                raise _Unavailable(f"HTTP {response.status}，未跟随跳转")
+            raw = bytearray()
+            while len(raw) <= MAX_BYTES:
+                budget()
+                chunk = response.read1(min(16384, MAX_BYTES + 1 - len(raw)))
+                if not chunk:
+                    break
+                raw.extend(chunk)
+            if len(raw) > MAX_BYTES:
+                raise _Unavailable("响应超过 256 KiB")
+            doc = json.loads(raw)
+            if not isinstance(doc, dict):
+                raise _Unavailable("响应格式不符")
+            return doc
+        finally:
+            response.close()
+
+    def gap(kind, message):
+        counts["gap"] += 1
+        rows.append((f"{kind}/gap{counts['gap']}", "UNKNOWN", message, {}))
+
+    def enqueue(kind, ref, members=False):
+        refs = ref if isinstance(ref, list) else [ref]
+        if not refs:
+            gap(kind, "设备清单为空")
+            return
+        if len(refs) > LIMITS[kind]:
+            gap(kind, "超出该类枚举上限，清单不完整")
+        local = set()
+        for entry in refs[:LIMITS[kind]]:
+            try:
+                leaf = members or isinstance(ref, list)
+                path = _path(entry, origin, kind, leaf)
+                if path in local:
+                    gap(kind, "资源链接重复，数量无法确认")
+                    continue
+                local.add(path)
+                pending.append((kind, path, leaf))
+            except ValueError:
+                gap(kind, "缺少或拒绝非标准、跨域设备链接")
+
+    for kind in ("Managers", "Systems"):
+        pending.append((kind, ROOT + kind, False))
+    try:
+        while pending:
+            kind, path, leaf = pending.popleft()
+            if path in seen:
+                continue
+            if leaf and counts[kind] >= LIMITS[kind]:
+                gap(kind, "超出该类枚举上限")
+                continue
+            try:
+                doc = get(path)
+            except (_Unavailable, ValueError, RecursionError) as exc:
+                conn.close()
+                gap(kind, str(exc) if isinstance(exc, _Unavailable) else "无效 JSON")
+                continue
+            if not leaf:
+                members = doc.get("Members")
+                if not isinstance(members, list):
+                    gap(kind, "资源集合缺少 Members")
+                    continue
+                if doc.get("Members@odata.nextLink") or doc.get("Members@odata.count", len(members)) != len(members):
+                    gap(kind, "清单未完整返回，未请求分页")
+                enqueue(kind, members, members=True)
+                continue
+            counts[kind] += 1
+            kinds.add(kind)
+            data = _safe_fields(doc, (user, password, key))
+            status = _status(kind, data)
+            title = str(data.get("model") or data.get("part_number") or kind)
+            if status == "UNKNOWN":
+                title += "；缺少可核实的型号、状态或关键字段"
+            rows.append((f"{kind}{counts[kind]:02d}", status, title, data))
+            links = doc.get("Links") if isinstance(doc.get("Links"), dict) else {}
+            for child in CHILDREN.get(kind, ()):
+                ref = doc.get(child) or links.get(child)
+                if ref:
+                    enqueue(child, ref)
+        for kind in ("Systems", "Managers", "Processors", "Memory", "Storage", "Drives",
+                     "NetworkInterfaces", "PCIeDevices"):
+            if kind not in kinds:
+                gap(kind, "控制器未返回该类可核实设备")
+    finally:
+        conn.close()
+
+
+def collect(ctx, url, user, password, ca_file=""):
+    """Store only allowlisted evidence, including on timeout or denial."""
+    results = []
+    end = time.monotonic() + TIME_LIMIT
+
+    def worker():
+        try:
+            _walk(results, url, user, password, ca_file, end)
+        except _Stop as exc:
+            results.append(("access", "UNKNOWN", str(exc), {}))
+        except (TypeError, ValueError, AttributeError, OverflowError):
+            results.append(("access", "UNKNOWN", "BMC 地址、认证参数或证书配置无效", {}))
+        except (OSError, http.client.HTTPException):
+            results.append(("access", "UNKNOWN", "控制器不可达、超时或证书校验失败", {}))
+
+    # The caller must also be bounded while a resolver or TLS peer is stalled.
+    thread = threading.Thread(target=worker, daemon=True)
+    thread.start()
+    thread.join(max(0, end - time.monotonic()))
+    rows = list(results)
+    if thread.is_alive() or not rows:
+        rows.append(("budget", "UNKNOWN", "达到时间上限或未取得有效响应", {}))
+    ctx.raw["redfish"] = []
+    for device, status, summary, data in rows:
+        ctx.raw["redfish"].append(dict(device=device, status=status, details=data))
+        ctx.add("redfish", device, status, summary, data, evidence="redfish")
