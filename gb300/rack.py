@@ -1,4 +1,4 @@
-"""Offline GB300-Test rack.py checks. Never connect to or control a device."""
+"""Check a saved rack snapshot without connecting to any device."""
 import datetime
 import math
 from collections import Counter
