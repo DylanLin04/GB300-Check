@@ -81,6 +81,35 @@ class CliTest(unittest.TestCase):
             self.assertEqual(cli.main(args + ["--install-tools", "--snapshot", str(self.snapshot)]), 3)
             self.assertEqual(install.call_count, 2)
 
+    def test_build_snapshot_only_uses_measured_data_and_never_overwrites(self):
+        dst = self.root / "combined.json"
+        (self.root / "rack.json").write_bytes(self.snapshot.read_bytes())
+        args = ["--build-snapshot", str(self.root), "--snapshot", str(dst)]
+        self.assertEqual(cli.main(args), 0)
+        measured = json.loads(dst.read_text())
+        self.assertFalse(measured["operation_permitted"])
+        self.assertEqual(measured["captured_at"], "2026-01-01T01:00:00Z")
+        self.assertEqual(measured["nvlink"], [])
+        self.assertEqual(cli.main(args), 3)
+        self.assertEqual(json.loads(dst.read_text()), measured)
+
+    def test_tray_list_and_site_options_are_validated_before_access(self):
+        for value in ("T00", "T19", "T03,T02", "T01,T01", "T04-T01", "T01,T02-T07"):
+            with self.assertRaises(SystemExit):
+                cli.parse(["--rack", "--powered-safe", "--site", "site", "--snapshot", "snap",
+                           "--functional", "--attended", "--trays", value])
+        for items in (["t01"], ["t01"]*18, ["bad host"]*18, [123]*18, ["t01\\nt02"]*18):
+            path = self.root / "site.json"
+            path.write_text(json.dumps({"imex_hosts": items}))
+            with self.assertRaises(ValueError):
+                cli.site_file(path)
+        ips = [f"10.44.2.{i}" for i in range(1, 19)]
+        iface = dict(kind="rdma", interface="p0", addresses=ips)
+        self.assertEqual(cli.preflight.pairs([iface], 0)["p0"]["dst"], ips[1])
+        for invalid in ([iface, iface], [dict(iface, addresses=ips[:-1])], [dict(iface, kind="other")]):
+            with self.assertRaises(ValueError):
+                cli.preflight.pairs(invalid, 0)
+
     def test_snapshot_only_never_contacts_hosts(self):
         folder = self.collect()
         doc = json.loads((folder / "run_data.json").read_text(encoding="utf-8"))
