@@ -7,7 +7,7 @@ import unittest
 from unittest.mock import patch
 
 from gb300 import deploy as transport
-from gb300 import worker, checks, disks
+from gb300 import worker, checks, disks, extras
 from tests.test_peripherals import Tray
 
 
@@ -26,6 +26,32 @@ class TransportTest(unittest.TestCase):
         with patch.object(transport.subprocess, "run", side_effect=FileNotFoundError()), redirect_stdout(log):
             self.assertEqual(transport.check_tools(hosts), 1)
         self.assertIn("可运行采集程序 0/18", log.getvalue())
+
+    def test_precheck_groups_offline_and_preinstalled_dependencies(self):
+        results = [({"missing": ["nvme", "ip", "devlink", "nvidia-smi"], "missing_libs": ["libnccl.so.2"]}, ""),
+                   ({"missing": ["nvme"], "missing_libs": ["libcuda.so.1"]}, "")]
+        with redirect_stdout(io.StringIO()) as output:
+            transport._preparation(results)
+        offline, onsite = output.getvalue().split("请现场管理员核对")
+        self.assertIn("nvme-cli T01、T02", offline)
+        self.assertIn("libnccl2 T01", offline)
+        self.assertEqual(offline.count("iproute2"), 1)
+        self.assertIn("libcuda.so.1 T02", onsite)
+        self.assertIn("nvidia-smi T01", onsite)
+        self.assertNotIn("nvidia-smi", offline)
+
+    def test_read_only_parser_exception_is_limited_to_its_section(self):
+        for collector, first, next_part in ((checks, "_inventory", "_topology"),
+                                             (disks, "_storage", "_network"),
+                                             (extras, "_record_cpu", "_software")):
+            ctx = worker.Context("T01", "first", ["first"])
+            with patch.object(collector, first, autospec=True, side_effect=RuntimeError("not logged")), \
+                 patch.object(collector, next_part) as following, patch.object(ctx, "read", return_value=""), \
+                 patch.object(ctx, "cmd", return_value=(127, "")), patch.object(extras, "_sysfs", return_value=[]):
+                collector.collect(ctx)
+            following.assert_called_once()
+            self.assertIn("RuntimeError", ctx.rows[0]["summary"])
+            self.assertNotIn("not logged", ctx.rows[0]["summary"])
 
     def test_unsupported_interpreter_is_not_confused_with_ssh_failure(self):
         for rc, diagnostic, status in [(78, b"", "SKIP"), (127, b"timeout: not found", "SKIP"),
@@ -58,6 +84,8 @@ class TransportTest(unittest.TestCase):
             self.assertEqual(row["status"], "SKIP" if reason else "UNKNOWN")
             self.assertEqual(row["details"].get("skip_reason"), reason)
             self.assertEqual(ctx.raw[key].get("skip_reason"), reason)
+        self.assertIn("tool 查询异常，退出码 1", ctx.rows[4]["summary"])
+        self.assertIn("tool 超时", ctx.rows[5]["summary"])
         ctx.add("disk", "broken", "FAIL", "链路降级", evidence="demo_0")
         self.assertEqual(ctx.rows[-1]["status"], "FAIL")
         ctx.add("host", "mixed", "UNKNOWN", "采集不全", evidence=["demo_1", "demo_5"])
