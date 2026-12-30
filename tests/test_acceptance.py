@@ -42,6 +42,9 @@ class CliTest(unittest.TestCase):
     def test_invalid_flags_never_enter_collection(self):
         flags = ["--functional", "--attended"]
         cases = [
+            ["--deploy", "--install-tools"], ["--deploy", "--plan-tools"],
+            ["--deploy", "--install-tools", "--check-only", "--powered-safe"],
+            ["--start", "--powered-safe", "--install-tools"], ["--prepare", "--plan-tools"],
             [], ["04"], ["--run", "00,04"], ["--run", "00,00"], ["03", "300"], ["--rack"], ["--local"], ["--management"],
             ["--rack", "--powered-safe", "--local"], ["--local", "--powered-safe", "--hosts", "hosts"],
             ["--rack", "--powered-safe", "--redfish", "urls"], ["--rack", "--powered-safe", *flags],
@@ -56,6 +59,27 @@ class CliTest(unittest.TestCase):
                 with self.subTest(args=args), self.assertRaises(SystemExit) as error:
                     cli.parse(args)
                 self.assertEqual(error.exception.code, 2)
+
+    def test_offline_deployment_needs_explicit_mode_and_valid_media(self):
+        hosts = self.root/"hosts.txt"
+        hosts.write_text("".join(f"tray{i:02d}\n" for i in range(1, 19)))
+        args = ["--deploy", "--powered-safe", "--hosts", str(hosts), "--output", str(self.root)]
+        with patch.object(cli.sys, "platform", "linux"), patch.object(cli.deploy, "check_tools", return_value=0) as check, \
+                patch.object(cli.deploy, "install_tools", return_value=0) as install, \
+                patch.object(cli.media, "verify_tree", return_value=64) as verify:
+            self.assertEqual(cli.main(args), 0)
+            install.assert_not_called()
+            verify.assert_not_called()
+            self.assertEqual(cli.main(args + ["--plan-tools"]), 0)
+            self.assertTrue(install.call_args.kwargs["plan"])
+            self.assertEqual(cli.main(args + ["--install-tools"]), 0)
+            self.assertFalse(install.call_args.kwargs["plan"])
+            self.assertEqual(len(install.call_args.args[0]), 18)
+            self.assertEqual(check.call_count, 2)
+            verify.side_effect = ValueError("缺包")
+            self.assertEqual(cli.main(args + ["--install-tools"]), 3)
+            self.assertEqual(cli.main(args + ["--install-tools", "--snapshot", str(self.snapshot)]), 3)
+            self.assertEqual(install.call_count, 2)
 
     def test_snapshot_only_never_contacts_hosts(self):
         folder = self.collect()
