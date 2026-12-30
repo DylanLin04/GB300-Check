@@ -12,8 +12,7 @@ PREFIX = "gb300-check/"
 FILES = (
     ".gitattributes", ".gitignore", "README.md", "run_gb300.sh",
     "configs/apt_arm64.json", "scripts/install_on_gb300.sh",
-    "configs/hosts.txt.example", "configs/site.example.json", "configs/bmc.txt.example",
-    "configs/rack_devices.example.json", "configs/gb300_theoretical_specs.json",
+    "configs/hosts.txt.example", "configs/gb300_theoretical_specs.json",
     "docs/测试详细手册.md", "tools/gpu_gemm_bench.py",
     "scripts/00_run_env.sh", "scripts/01_run_gpu.sh", "scripts/02_run_comm_nvlink.sh",
     "scripts/03_run_power.sh", "scripts/05_run_cpu.sh", "scripts/06_run_memory.sh",
@@ -137,7 +136,7 @@ def download(root):
     print("ARM64 软件包校验通过", verify_tree(root), flush=True)
     print("离线包包含主机工具、NCCL 运行库及依赖。此步骤不安装软件。")
     print("断网前，请按手册核对 18 台的系统、驱动、IMEX、网络和 SSH 权限。")
-    print("另备本柜 hosts.txt、site.json，并确认现场能导出最新的 rack_devices.json。")
+    print("只需准备 T01 到 T18 的 18 个 SSH 管理地址，在 T01 填写 configs/hosts.txt。")
 
 
 def _archive(path):
