@@ -2,6 +2,7 @@
 import json
 from pathlib import Path
 import unittest
+from unittest.mock import patch
 
 from gb300 import preflight, rack as management
 
@@ -96,12 +97,26 @@ class Snapshot(unittest.TestCase):
             (9000, [1, 2000], "FAIL"), (-1, [0, 2000], "FAIL"),
             (None, [1, 2000], "UNKNOWN"), (1000, [True, 2000], "UNKNOWN"),
             (True, [1, 2000], "UNKNOWN"), (1000, [-1, 2000], "UNKNOWN"),
-            (1000, [], "UNKNOWN"), (2000, [1, 2000], "PASS"),
+            (1000, None, "UNKNOWN"), (1000, [1], "UNKNOWN"), (1000, [2, 1], "UNKNOWN"),
+            (0, [1, 2000], "FAIL"), (2000, [1, 2000], "PASS"),
         ):
             with self.subTest(value=value, limits=limits):
                 self.doc["rack_w"] = value
                 self.base["ranges"]["rack_w"] = limits
                 self.assertEqual(self.inspect()["rack_w"], expected)
+
+    def test_power_reading_without_limits(self):
+        del self.base["ranges"]
+        for limits in ({}, {"ranges": {}}, {"ranges": {"rack_w": []}}):
+            with self.subTest(limits=limits), patch.dict(self.base, limits):
+                self.assertEqual(self.inspect()["rack_w"], "PASS")
+                _, summary, details = self.rows["rack_w"]
+                self.assertIn("未比对限值", summary)
+                self.assertEqual(details, {"value": 1000, "range": None})
+        for value in (None, True, "1000", float("inf"), float("nan"), 0, -1):
+            with self.subTest(value=value):
+                self.doc["rack_w"] = value
+                self.assertEqual(self.inspect()["rack_w"], "FAIL" if value == -1 else "UNKNOWN")
 
     def test_imex_firmware_evidence(self):
         for packages, expected in (
