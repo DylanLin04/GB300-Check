@@ -1,6 +1,5 @@
 """GB300 NVL72 GPU、Fabric 和 NVLink 单次只读快照。
 
-沿用 GB300-Test 的 checks.py、rack.py 和 inventory_doc.py 解析规则。
 按 UUID 关联索引和 XML。单次计数只能说明历史记录，不能证明有新增错误。
 """
 import csv
