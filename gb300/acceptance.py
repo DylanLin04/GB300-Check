@@ -40,14 +40,13 @@ def parse(argv):
         description="""GB300 NVL72 整柜配置检查与单次功能验证
 
 现场只登录第一台计算托盘（T01）。主机检查直接在 Linux 裸机运行，无需容器镜像。
-普通账号可核对快照、出报告和打包。设备访问需单独授权，程序不会自动提权。
-以下命令只处理本地文件。
-  bash run_gb300.sh --prepare          联网电脑制作离线包，把两个文件带到 T01
-  bash run_gb300.sh --deploy           T01 解压并填好配置后，核对本柜资料
-  bash run_gb300.sh --start            T01 读取机柜管理快照，记下测试编号
-  bash run_gb300.sh --finish 测试编号  T01 按本次编号校验并打包结果
+  bash run_gb300.sh --prepare                  联网电脑下载 ARM64 软件，制作离线包
+  bash run_gb300.sh --deploy --powered-safe    T01 预检 18 台主机，无安装动作
+  bash run_gb300.sh --start --powered-safe     T01 只读清点整柜，记下测试编号
+  bash run_gb300.sh --finish 测试编号          T01 按编号校验并打包结果
 
-仅有快照也可直接用 --start。只查快照时，整柜总评不会是 PASS。
+仅在现场允许使用已开机的主机时加 --powered-safe。单独 --start 仅读本地快照。
+只有另加 --install-tools 才会按授权补装缺失软件。功能验证另需现场许可和监护。
 不支持、缺工具或权限不足的项目记为 SKIP。无法确认安全条件时，停止主动验证。
 需要连接设备时，先看 docs/测试详细手册.md 中的运行条件。""",
         epilog="""在交互终端执行 bash run_gb300.sh 可打开菜单。
@@ -55,12 +54,12 @@ def parse(argv):
     actions = p.add_argument_group("每次选一项操作")
     actions.add_argument("-h", "--help", action="help", help="查看用法并退出")
     mode = actions.add_mutually_exclusive_group(required=True)
-    mode.add_argument("--prepare", action="store_true", help="打包本地程序，生成离线包和校验文件")
+    mode.add_argument("--prepare", action="store_true", help="下载并校验 Ubuntu 24.04 ARM64 软件，生成整柜离线包")
     mode.add_argument("--check-bundle", type=Path, nargs="?", const=REPO_ROOT.parent, metavar="DIR",
                       help="核对离线包和 SHA256，默认在程序目录的上一级查找")
     mode.add_argument("--deploy", "--check", action="store_true",
                       help="检查配置。加 --powered-safe 才会检查 18 台主机的工具")
-    mode.add_argument("--check-local", action="store_true", help="只核对本机 Python 版本和程序文件")
+    mode.add_argument("--check-local", action="store_true", help="核对本机 Python、程序和已解压的离线软件")
     mode.add_argument("--start", action="store_true", help="新建一次检查，默认只读本地管理快照")
     mode.add_argument("--run", type=normalize_ids, metavar="00,03", help="选择模块，多个编号用英文逗号分隔。默认只读本地快照")
     mode.add_argument("module", nargs="?", type=normalize_ids, metavar="ID", help="按编号选择模块，例如 bash run_gb300.sh 02")
@@ -72,7 +71,10 @@ def parse(argv):
                       help="按测试编号或会话目录出报告并打包。\n省略时取最近一次有记录和校验清单的检查")
     mode.add_argument("--list", "-l", action="store_true", help="查看模块编号、脚本和结果目录")
     config = p.add_argument_group("配置与结果路径")
-    config.add_argument("--check-only", action="store_true", help="与 --deploy 一起使用。预检始终不会安装软件")
+    deploy_mode = config.add_mutually_exclusive_group()
+    deploy_mode.add_argument("--check-only", action="store_true", help="与 --deploy 一起使用，仅预检")
+    deploy_mode.add_argument("--plan-tools", action="store_true", help="配合 --deploy --powered-safe，在 18 台上预演补装，不安装")
+    deploy_mode.add_argument("--install-tools", action="store_true", help="配合 --deploy --powered-safe，按管理员授权逐台离线补装")
     config.add_argument("--snapshot", type=Path, help="机柜管理快照，默认 configs/rack_devices.json")
     config.add_argument("--redfish", type=Path, metavar="URL_FILE", help="只读查询 BMC，按托盘顺序提供 18 个 HTTPS 地址")
     config.add_argument("--ca-file", help="与 --redfish 一起使用，指定受信任的 CA 证书")
@@ -89,6 +91,8 @@ def parse(argv):
     a.modules = list(a.run or a.module or MODULES)
     if a.check_only and not a.deploy:
         p.error("--check-only 仅可与 --deploy 一起使用")
+    if (a.plan_tools or a.install_tools) and not (a.deploy and a.powered_safe):
+        p.error("预演或补装软件仅可与 --deploy --powered-safe 一起使用")
     if a.report or a.pack or a.prepare or a.check_bundle or a.list or a.check_local:
         if any((a.hosts, a.site, a.redfish, a.ca_file, a.snapshot, a.powered_safe, a.functional, a.attended)):
             p.error("此命令不接受设备参数")
@@ -189,12 +193,66 @@ def _save_tray(folder, data):
     session.save(folder/"raw"/(data["tray"]+".json"),raw)
 
 
+def _snapshot_gate(path, previous, rack, site, trays, record):
+    """Recheck the site's own export. Never manufacture a new timestamp or renew a stale reading."""
+    try:
+        if path.is_symlink() or not path.is_file():
+            raise ValueError
+        before = path.stat()
+        current = _safe_json(path)
+        after = path.stat()
+        if (path.is_symlink() or before.st_ino != after.st_ino or before.st_dev != after.st_dev
+                or before.st_mtime_ns != after.st_mtime_ns or before.st_size != after.st_size):
+            raise ValueError
+        json.dumps(current, ensure_ascii=False, allow_nan=False).encode("utf-8")
+        # Compare JSON types as well as values (True == 1 in Python).
+        def encoded(data, key):
+            return json.dumps(data[key], sort_keys=True, allow_nan=False) if key in data else None
+
+        changed = sorted(k for k in current.keys() | previous.keys() if encoded(current, k) != encoded(previous, k))
+        record.update(captured_at=current.get("captured_at"), rack_w=current.get("rack_w"), changed=changed)
+        if changed:
+            fresh = Context("RACK", "", rack.hosts)
+            management.collect(fresh, current, site)
+            errors = [r for r in fresh.rows if r["status"] == "FAIL"]
+            if errors:
+                record["faults"] = [{k: r[k] for k in ("device", "summary", "details")} for r in errors]
+                return previous, "FAIL", "管理快照复核异常，" + errors[0]["summary"]
+            frozen = [k for k in changed if k not in ("captured_at", "rack_w")]
+            if frozen:
+                record["changed_values"] = {k: current.get(k) for k in frozen if k in previous}
+                if current.get("operation_permitted") is False:
+                    return previous, "SKIP", "现场已撤销运行许可"
+                return previous, "UNKNOWN", "管理快照中的固定字段发生变化，" + "、".join(frozen)
+            old_time = datetime.fromisoformat(previous["captured_at"].replace("Z", "+00:00"))
+            new_time = datetime.fromisoformat(current["captured_at"].replace("Z", "+00:00"))
+            if not old_time.tzinfo or not new_time.tzinfo or new_time <= old_time:
+                return previous, "UNKNOWN", "管理快照更新后采集时间未严格递增或缺少时区"
+            if (datetime.fromisoformat(rack.started) - old_time).total_seconds() > 258:
+                return previous, "UNKNOWN", "开始清点时的管理快照已过期或剩余时间不足"
+            # New power readings must also pass the original limits. Preserve the
+            # initial rack findings (including identity and host coverage) below.
+            reason = preflight.active_reason(fresh, current, trays)
+            if reason:
+                return previous, "UNKNOWN", reason
+        reason = preflight.active_reason(rack, current, trays)
+        return current, "UNKNOWN" if reason else "PASS", reason
+    except (OSError, ValueError, TypeError, KeyError, AttributeError, OverflowError, RecursionError) as exc:
+        record["error"] = type(exc).__name__
+        return previous, "UNKNOWN", "管理快照无法安全读取或核实，停止主动验证"
+
+
 def _active(trays, rack, snapshot, site, folder, args):
     stop = "" if args.functional else "本次仅采集配置和只读状态"
     for i, tray in enumerate(trays):
         if not stop:
-            stop = preflight.active_reason(rack, snapshot, trays)
+            record = {"checked_at": stamp()}
+            rack.raw.setdefault("active_snapshots", {})[tray["tray"]] = record
+            snapshot, status, stop = _snapshot_gate(args.snapshot, snapshot, rack, site, trays, record)
+            record.update(status=status, reason=stop)
             if stop:
+                stop = tray["tray"] + " " + stop
+                rack.add("management", "interlocks/" + tray["tray"], status, stop, evidence="active_snapshots")
                 print("未继续主动验证", stop, flush=True)
         if stop:
             tray["rows"].append(dict(tray=tray["tray"], section="function", device="主动检查",
@@ -234,6 +292,22 @@ def show_result(folder, status):
     }[status])
     print("总结报告", folder / names[0])
     print("配置清册", folder / names[4])
+
+
+def rack_progress(trays, functional):
+    rows = [r for tray in trays for r in tray["rows"]]
+    def unique(section, pattern, field):
+        return len({r["details"][field] for r in rows if r["section"] == section
+                    and re.fullmatch(pattern, r["device"]) and r["details"].get(field)})
+    print(f"整柜清点　启动标识 {unique('host','boot_id','boot')}/18，"
+          f"GPU UUID {unique('gpu','GPU[0-9]+','uuid')}/72，"
+          f"NVMe 序列号 {unique('disk','nvme[0-9]+','serial')}/54")
+    if functional:
+        passed = {(r["tray"], r["device"]) for r in rows
+                  if r["section"] == "function" and r["status"] == "PASS"}
+        gpu = sum(bool(re.fullmatch("GPU[0-3]", d)) for _, d in passed)
+        nccl = sum(d == "NCCL" for _, d in passed)
+        print(f"单次功能通过　矩阵校验 {gpu}/72 张卡，同托盘四卡 NCCL {nccl}/18 台")
 
 
 def collect(args):
@@ -293,6 +367,8 @@ def collect(args):
             rack.add("rack", "T01", state, {"PASS": "主控与首行相符", "FAIL": "主控与首行启动标识不符",
                                             "UNKNOWN": "缺少启动标识，无法确认主控为 T01"}[state])
         _active(trays, rack, snapshot, site, folder, args)
+        if args.rack:
+            rack_progress(trays, args.functional)
     _save_tray(folder, rack.finish())
     doc = dict(version=1, scope=scope, hosts=hosts, started=rack.started, finished=stamp(),
                active=args.functional, modules=args.modules,
@@ -332,6 +408,10 @@ def check(args):
         raise ValueError("程序缺少文件 " + "、".join(missing))
     print("程序文件齐全，Python", sys.version.split()[0])
     if args.check_local:
+        if (REPO_ROOT / "offline_bundle").exists():
+            print("本地 ARM64 软件包校验通过", media.verify_tree(REPO_ROOT))
+        else:
+            print("当前只有源码。请在联网电脑执行 --prepare 制作整柜离线包。")
         return 0
     hosts = hosts_file(args.hosts) if args.hosts else []
     site, snapshot = site_file(args.site), _safe_json(args.snapshot)
@@ -353,6 +433,17 @@ def check(args):
     management.collect(ctx, snapshot, site)
     if args.snapshot and blocked(snapshot, ctx):
         raise ValueError("现场状态未确认，未连接主机")
+    if args.plan_tools or args.install_tools:
+        if not sys.platform.startswith("linux"):
+            raise ValueError("整柜软件部署请从 Linux T01 执行")
+        print("本地 ARM64 软件包校验通过", media.verify_tree(REPO_ROOT), flush=True)
+        logs = args.output.resolve() / datetime.now().strftime("deploy_%Y%m%d_%H%M%S_%f")
+        rc = deploy.install_tools(hosts, REPO_ROOT, logs, plan=args.plan_tools)
+        if args.install_tools:
+            print("复核 18 台主机的工具和运行库。", flush=True)
+            checked = deploy.check_tools(hosts)
+            return rc or checked
+        return rc
     print("从 T01 通过 SSH 检查 18 台主机的 Python 和采集工具，不安装软件。", flush=True)
     return deploy.check_tools(hosts)
 
