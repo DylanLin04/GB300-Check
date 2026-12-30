@@ -36,6 +36,13 @@ class OfflineMedia(unittest.TestCase):
             stub.start()
             self.addCleanup(stub.stop)
 
+    def test_readme_module_list_matches_report_order(self):
+        import re
+        from gb300 import specs
+        readme = (specs.REPO_ROOT / "README.md").read_text(encoding="utf-8")
+        rows = re.findall(r"(?m)^\| ([0-9]{2}) \|", readme.split("## 6. 测试覆盖范围")[1])
+        self.assertEqual(rows, [name[:2] for name in specs.MODULE_META])
+
     def test_release_arch_and_no_unnecessary_software(self):
         self.assertEqual({r["arch"] for r in self.real.values()}, {"arm64", "all"})
         nv = [r for r in self.real.values() if r["url"].startswith(media.SOURCES["nvidia"])]
