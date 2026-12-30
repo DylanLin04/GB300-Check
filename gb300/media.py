@@ -22,11 +22,11 @@ FILES = (
     *(f"gb300/{name}.py" for name in (
         "__init__", "acceptance", "checks", "deploy", "disks", "extras", "inventory_doc",
         "media", "modules", "power", "preflight", "rack", "redfish", "report_gen",
-        "session", "specs", "worker")),
+        "session", "snapshot", "specs", "worker")),
     "tests/__init__.py",
     *(f"tests/test_{name}.py" for name in (
-        "acceptance", "evidence", "functional", "graphics", "host", "management",
-        "media", "install", "deploy", "modules", "peripherals", "rack", "redfish", "report", "tiny")),
+        "acceptance", "evidence", "forward", "functional", "graphics", "host", "management",
+        "media", "install", "deploy", "modules", "peripherals", "rack", "redfish", "report", "snapshot", "tiny")),
 )
 
 
