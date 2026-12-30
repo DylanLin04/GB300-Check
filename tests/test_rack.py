@@ -37,6 +37,9 @@ class RackRun(unittest.TestCase):
             for i in range(6)]
         self.snapshot["captured_at"] = dt.datetime.now(dt.timezone.utc).isoformat()
         self.after_tray = None
+        self.exclude = set()
+        self.scoped = False
+        self.split_export = False
         self.fault = ""
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
@@ -83,26 +86,29 @@ class RackRun(unittest.TestCase):
         add("disk", "inventory")
         for j in range(3):
             add("disk", f"nvme{j}", model="disk", namespace=f"nvme{j}n1", serial=f"disk{i}-{j}", firmware="1.0")
-        add("network", "inventory")
+        add("network", "inventory", "FAIL" if issue == "ports" else "PASS")
         for j in range(6):
             add("network", f"mlx5_{j}:1", interface=f"net{j}", role="cx8" if j < 4 else "bf3",
                 serial=f"cx{i}-{j}" if j < 4 else f"bf3{i+1}", firmware="1.0")
         return ctx.finish()
 
-    def fetch(self, i, hosts, local=False, active=None):
+    def fetch(self, i, hosts, local=False, active=None, **opts):
         self.assertEqual(hosts, self.hosts)
         self.assertFalse(local)
         if active is None:
             self.reads.append(i)
+            self.options[i] = opts
             return self.inventory(i)
-        self.assertCountEqual(self.reads, range(18))
+        self.assertCountEqual(self.reads, set(range(18)) - self.exclude)
         self.assertTrue(active["authorized"])
         self.assertEqual(active["boot"], boot(i))
         self.assertEqual(active["uuids"], cards(i))
         self.assertEqual(len(active["facts"]["disks"]), 3)
         self.assertEqual(len(active["facts"]["ports"]), 6)
-        self.assertEqual(len(active["peers"]), 6)
-        self.assertEqual(active["peers"]["net0"]["dst"], f"10.10.0.{(i ^ 1)+1}")
+        if not self.scoped:
+            self.assertEqual(len(active["peers"]), 6)
+            self.assertEqual(active["peers"]["net0"]["dst"], f"10.10.0.{(i ^ 1)+1}")
+        self.plans[i] = active
         self.active.append(i)
         ctx = Context(f"T{i+1:02d}", hosts[i], hosts)
         result = gate.run(ctx, SimpleNamespace(run=self.simulate_host), "", active)
@@ -128,9 +134,19 @@ class RackRun(unittest.TestCase):
 
     def invoke(self, active=True, blocked=False):
         self.reads, self.active, self.actions = [], [], []
+        self.options, self.plans = {}, {}
         (self.root / "hosts").write_text("\n".join(self.hosts))
         (self.root / "site.json").write_text(json.dumps(self.site))
-        (self.root / "snapshot.json").write_text(json.dumps(self.snapshot))
+        if self.split_export:
+            data = dict(self.snapshot)
+            folder = self.root / "snapshot.json"
+            folder.mkdir(exist_ok=True)
+            for role in app.management.ROLES:
+                (folder / (role + ".json")).write_text(json.dumps({
+                    "rack_id": data["rack_id"], "captured_at": data["captured_at"], role: data.pop(role)}))
+            (folder / "rack.json").write_text(json.dumps(data))
+        else:
+            (self.root / "snapshot.json").write_text(json.dumps(self.snapshot))
         out = self.root / ("output-" + str(len(list(self.root.glob("output-*")))))
         args = app.parse(self.args + (self.flags if active else []) + ["--output", str(out)])
 
@@ -163,12 +179,86 @@ class RackRun(unittest.TestCase):
             rc = app.collect(args)
         folder, = out.glob("session_*")
         doc = json.loads((folder / "run_data.json").read_text(encoding="utf-8"))
-        self.assertCountEqual(self.reads, [] if blocked else range(18))
+        self.assertCountEqual(self.reads, [] if blocked else set(range(18)) - self.exclude)
         self.assertEqual(len(list((folder / "raw").glob("*.json"))), 1 if blocked else 19)
         self.assertTrue(list(folder.glob("GB300_NVL72_软硬件配置与版本清册_*.csv")))
         self.result = doc["rows"]
         self.folder = folder
         return rc
+
+    def test_explicit_subset_retains_all_rack_interlocks(self):
+        self.scoped = True
+        self.flags += ["--trays", "T03"]
+        self.assertEqual(self.invoke(), 1)
+        self.assertEqual(self.active, [2])
+        self.assertEqual(self.plans[2]["peers"], {})
+        self.assertEqual(session.replay(self.folder), "INCOMPLETE")
+        for fault in ("alarm", "hot", "duplicate", "bad_imex", "offline"):
+            self.fault = fault
+            self.assertNotEqual(self.invoke(), 0)
+            self.assertFalse(self.actions)
+
+    def test_offline_slot_must_be_unselected_and_confirmed_off(self):
+        self.scoped = True
+        self.flags += ["--trays", "T01-T17"]
+        self.fault = "offline"
+        self.assertEqual(self.invoke(), 1)
+        self.assertFalse(self.active)
+        self.snapshot["bmc"][-1]["power_state"] = "OFF"
+        self.exclude = {17}
+        self.assertEqual(self.invoke(), 1)
+        self.assertEqual(self.active, list(range(17)))
+        self.assertEqual(len(self.actions), 85)
+        self.assertEqual(self.options[0]["imex_off"], self.hosts[-1:])
+        self.assertEqual(self.options[0]["imex_hosts"], self.hosts[:-1])
+        self.assertFalse(self.plans[16]["peers"])
+        self.assertEqual(session.replay(self.folder), "INCOMPLETE")
+        self.assertTrue(any(r["device"] == "maintenance" and r["tray"] == "T18" for r in self.result))
+
+    def test_network_fault_kept_in_result_but_independent_of_gpu_only(self):
+        self.fault = "ports"
+        self.assertEqual(self.invoke(), 2)
+        self.assertFalse(self.active)
+        self.args[:1] = ["--run", "01,02"]
+        self.assertEqual(self.invoke(), 2)
+        self.assertEqual(len(self.actions), 90)
+        self.assertEqual(session.replay(self.folder), "FAIL")
+        self.assertTrue(any(r["section"] == "network" and r["status"] == "FAIL" for r in self.result))
+
+    def test_imex_and_port_settings_preserve_ssh_identity(self):
+        self.site["imex_hosts"] = [f"10.31.8.{i}" for i in range(1, 19)]
+        self.site["port_rules"] = [dict(role="cx8", rate_gbps=400),
+                                   dict(role="bf3", tray="T03", device="mlx5_5:1", standby=True)]
+        self.assertEqual(self.invoke(False), 1)
+        self.assertEqual(self.options[2]["port_rules"], self.site["port_rules"])
+        self.assertEqual(self.options[17]["port_rules"], self.site["port_rules"][:1])
+        self.assertEqual(self.options[0]["imex_hosts"], self.site["imex_hosts"])
+
+    def test_split_export_preserves_earliest_time_and_checks_power(self):
+        self.split_export = True
+        start = dt.datetime.now(dt.timezone.utc) - dt.timedelta(seconds=30)
+        self.snapshot["captured_at"] = start.isoformat()
+
+        def update(i, directory):
+            path = directory / "rack.json"
+            row = json.loads(path.read_text())
+            row.update(captured_at=(start + dt.timedelta(seconds=i+1)).isoformat(), rack_w=1200+i)
+            path.write_text(json.dumps(row))
+        self.after_tray = update
+        self.assertEqual(self.invoke(), 0)
+        gates = json.loads((self.folder / "raw/RACK.json").read_text())["active_snapshots"]
+        self.assertEqual(gates["T18"]["rack_w"], 1216)
+        self.assertEqual(gates["T18"]["captured_at"], start.isoformat())
+        self.assertNotEqual(gates["T18"]["source_times"]["rack"], start.isoformat())
+
+        def revoke(i, directory):
+            path = directory / "rack.json"
+            row = json.loads(path.read_text())
+            row["operation_permitted"] = False
+            path.write_text(json.dumps(row))
+        self.after_tray = revoke
+        self.assertEqual(self.invoke(), 1)
+        self.assertEqual(self.active, [0])
 
     def test_flags_and_read_only(self):
         for args in (self.args[2:] + ["--rack"], self.args + self.flags[:1], self.args + self.flags[1:]):
