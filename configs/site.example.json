@@ -25,8 +25,5 @@
     "oob_failover": "",
     "console": ""
   },
-  "ranges": {
-    "rack_w": []
-  },
   "expected": []
 }
