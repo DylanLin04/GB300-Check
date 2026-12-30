@@ -230,3 +230,20 @@ class TestBindings(unittest.TestCase):
             rd._check_pci("mlx5_0", "0000:61:00.0")
             with self.assertRaises(rd.Skip):
                 rd._check_pci("mlx5_0", "0000:60:00.0")
+
+
+class RouteAccess(unittest.TestCase):
+    def test_denied_route_check_uses_fixed_read_only_command(self):
+        refused = Obj(returncode=1, stderr=b"Cannot open netlink socket: Operation not permitted")
+        reply = Obj(returncode=0, stderr=b"", stdout=b'[{"dev":"net0"}]')
+        with patch.object(rd.subprocess, "run", return_value=refused), \
+                patch.object(rd, "route_sudo", return_value=reply) as sudo, \
+                patch.object(rd.socket, "if_nametoindex", return_value=7):
+            self.assertEqual(rd._roce_route(plan(0, False))[0], 7)
+            self.assertEqual(sudo.call_args.args[0], ["/usr/bin/ip", "-j", "route", "get", "10.0.0.2",
+                                                     "from", "10.0.0.1"])
+            self.assertLessEqual(sudo.call_args.args[1], 2)
+            sudo.return_value = Obj(returncode=1, stderr=b"sudo: a password is required")
+            with self.assertRaises(rd.Skip) as error:
+                rd._roce_route(plan(0, False))
+            self.assertEqual(error.exception.reason, "permission")
