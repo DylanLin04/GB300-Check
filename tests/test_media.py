@@ -99,7 +99,7 @@ class OfflineMedia(unittest.TestCase):
         self.assertEqual(media.prepare(self.root, self.folder / "other.tar").read_bytes(), data)
 
     def test_missing_source_and_symlinks(self):
-        file = self.root / "configs/site.example.json"
+        file = self.root / "configs/hosts.txt.example"
         file.unlink()
         with self.assertRaises(ValueError):
             media.prepare(self.root)
