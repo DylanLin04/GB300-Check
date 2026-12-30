@@ -7,10 +7,10 @@ SPECS_JSON_PATH = REPO_ROOT / "configs" / "gb300_theoretical_specs.json"
 
 # Module IDs are shared by the command line, scripts and report directories.
 MODULE_META = {
-    "00_env": dict(dir_prefix="00_env_inventory", title="环境清点与固件基线", focus="设备身份、软件及版本"),
+    "00_env": dict(dir_prefix="00_env_inventory", title="软硬件清点与版本记录", focus="设备身份、软件及版本"),
     "01_gpu": dict(dir_prefix="01_gpu_compute_hbm", title="GPU 与 HBM", focus="逐卡状态与单次矩阵校验"),
     "02_comm_nvlink": dict(dir_prefix="02_nvlink_collective", title="NVLink 与集合通信", focus="链路、Fabric、IMEX 与托盘内通信"),
-    "03_power": dict(dir_prefix="03_power_telemetry", title="供电与传感器", focus="供电状态、整流模块及告警快照"),
+    "03_power": dict(dir_prefix="03_power_telemetry", title="供电与传感器", focus="托盘传感器、BMC 事件与供电告警"),
     "05_cpu": dict(dir_prefix="05_cpu_compute", title="Grace CPU", focus="处理器型号、核数与逐核校验"),
     "06_memory": dict(dir_prefix="06_memory_check", title="LPDDR5X 主存", focus="主存容量、EDAC、NUMA 单页校验"),
     "07_storage": dict(dir_prefix="07_nvme_storage", title="NVMe 存储", focus="盘位、SMART 与单次只读"),
