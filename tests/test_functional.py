@@ -81,6 +81,16 @@ class Functional(unittest.TestCase):
             self.assertEqual(fn.run({"ports": self.ports}, self.peers, ["08_network"])[0]["status"], "FAIL")
             action.assert_called_once()
 
+    def test_partial_ip_mapping_never_sends_on_standby_or_native_ib(self):
+        self.ports[2].update(interface="", rdma_port="mlx5_2:1", link_layer="InfiniBand")
+        self.ports[4].update(standby=True)
+        with patch.object(fn, "_ping", return_value=("PASS", "ok")) as ping:
+            rows = fn.run({"ports": self.ports}, {"p0": self.peers["p0"], "p4": self.peers["p4"]}, ["08_network"])
+            self.assertEqual([call.args[0] for call in ping.call_args_list], ["p0"])
+            self.assertEqual(len(rows), 6)
+            self.assertEqual(sum(r["status"] == "SKIP" for r in rows), 5)
+            self.assertIn("icmp/mlx5_2:1", {r["item"] for r in rows})
+
     def test_network_rejects_local_and_wrong_route(self):
         peers = {"src": "192.0.2.1", "dst": "192.0.2.2"}
         interfaces = [{"ifname": "p0", "addr_info": [{"local": peers["src"]}]}]
