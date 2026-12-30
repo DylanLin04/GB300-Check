@@ -290,21 +290,31 @@ def run(facts, peers, modules):
 
     if "08_network" in modules:
         records = facts.get("ports") or []
-        ports = [p.get("interface") for p in records]
-        if (len(ports) != 6 or len(set(ports)) != 6 or (peers and set(peers) != set(ports))
-                or not all(n and n != "lo" and re.fullmatch(r"[a-zA-Z0-9_][a-zA-Z0-9_.-]{0,14}", n)
-                           for n in ports)):
-            return results + [_row("icmp/coverage", "INCOMPLETE", "未确认 6 个不同的网口或对端映射异常")]
-        if peers and any(peers[name].get("role") != record.get("role") for name, record in zip(ports, records)):
-            return results + [_row("icmp/coverage", "FAIL", "网口的 CX-8 或 BF3 角色与配置不符")]
-        for name, record in sorted(zip(ports, records)):
+        ports = [p.get("interface") for p in records if p.get("interface")]
+        physical = [p.get("rdma_port") or p.get("interface") for p in records]
+        if (len(records) != 6 or len(set(physical)) != 6 or len(set(ports)) != len(ports)
+                or not set(peers or {}).issubset(ports)
+                or any(not p.get("interface") and (not p.get("rdma_port") or
+                       not (p.get("standby") or p.get("link_layer", "").lower() == "infiniband")) for p in records)
+                or not all(n != "lo" and re.fullmatch(r"[a-zA-Z0-9_][a-zA-Z0-9_.-]{0,14}", n) for n in ports)):
+            return results + [_row("icmp/coverage", "INCOMPLETE", "未确认 6 个物理端口或对端映射异常")]
+        for record in records:
+            name = record.get("interface")
+            if name in (peers or {}) and peers[name].get("role") != record.get("role"):
+                return results + [_row("icmp/coverage", "FAIL", "网口的 CX-8 或 BF3 角色与配置不符")]
+        for record in sorted(records, key=lambda p: p.get("interface") or p["rdma_port"]):
+            name = record.get("interface")
+            if not name or record.get("standby"):
+                note = "现场指定备用口，不发包" if record.get("standby") else "原生 InfiniBand 无 IP 接口，不发包"
+                results.append(_row("icmp/" + (name or record["rdma_port"]), "SKIP", note, "unsupported"))
+                continue
             skipped = _planned_skip("icmp/" + name, record)
             if skipped:
                 results.append(skipped)
                 if skipped["status"] != "SKIP":
                     return results
             elif not peers or name not in peers:
-                results.append(_row("icmp/" + name, "SKIP", "未配置此接口对端"))
+                results.append(_row("icmp/" + name, "SKIP", "未配置或未确认本次可用的对端"))
             elif missing_tool:
                 results.append(_row("icmp/" + name, "SKIP", *missing_tool))
             elif not check("icmp/" + name, _ping, name, peers[name]):
