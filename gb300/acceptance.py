@@ -39,11 +39,11 @@ def parse(argv):
         formatter_class=argparse.RawTextHelpFormatter,
         description="""GB300 NVL72 整柜配置检查与单次功能验证
 
-首次操作先看 README.md。以下是默认流程，全程只处理本地文件。
-  bash run_gb300.sh --prepare          在准备电脑打包，把两个文件带到现场
-  bash run_gb300.sh --deploy           解压并填好配置后，在主控上核对文件
-  bash run_gb300.sh --start            读取机柜管理快照，记下测试编号
-  bash run_gb300.sh --finish 测试编号  在同一台主控上校验并打包该次结果
+现场只登录第一台计算托盘（T01）。以下命令只处理本地文件。
+  bash run_gb300.sh --prepare          联网电脑制作离线包，把两个文件带到 T01
+  bash run_gb300.sh --deploy           T01 解压并填好配置后，核对本柜资料
+  bash run_gb300.sh --start            T01 读取机柜管理快照，记下测试编号
+  bash run_gb300.sh --finish 测试编号  T01 按本次编号校验并打包结果
 
 仅有快照也可直接用 --start。只查快照时，整柜总评不会是 PASS。
 需要连接设备时，先看 docs/测试详细手册.md 中的运行条件。""",
@@ -291,7 +291,7 @@ def collect(args):
     command = f"bash run_gb300.sh --finish {number}"
     if folder.parent != REPO_ROOT / "reports":
         command += " --output " + shlex.quote(str(folder.parent))
-    print("核对报告后，在同一台主控的程序目录执行下面的命令打包本次结果。")
+    print("核对报告后，在当前程序目录执行下面的命令打包本次结果。")
     print(command)
     return {"PASS": 0, "WARN": 1, "INCOMPLETE": 1, "FAIL": 2}[status]
 
@@ -359,7 +359,7 @@ def main(argv=None):
             return 0
         if args.prepare:
             path = media.prepare(REPO_ROOT)
-            print("离线包已就绪，请把下面两个文件一起复制到现场主控。", path, str(path) + ".sha256", sep="\n")
+            print("离线包已就绪，请把下面两个文件一起复制到 T01 的 /srv/gb300-media/ 目录。", path, str(path) + ".sha256", sep="\n")
             return 0
         if args.check_bundle:
             print("离线包校验通过", media.verify(args.check_bundle))
