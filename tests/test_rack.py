@@ -285,7 +285,7 @@ class RackRun(unittest.TestCase):
             self.assertEqual(len(peers), 6)
             self.assertEqual(peers["net0"]["dst"], f"10.10.0.{(i^1)+1}")
         self.assertEqual({r["device"]: r["status"] for r in self.result if r["section"] == "management"},
-                         {k: "SKIP" for k in ("nvlink", "psu", "oob", "bf3", "rack_w")})
+                         {k: "SKIP" for k in ("nvlink", "nvlink_asics", "psu", "oob", "bf3", "rack_w", "power")})
         self.assertIn("矩阵校验 72/72", self.stdout)
         self.assertIn("NCCL 18/18", self.stdout)
         self.assertIn("36/36 对", self.stdout)
