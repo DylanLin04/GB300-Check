@@ -1,0 +1,30 @@
+{
+  "network": [],
+  "firmware": {
+    "bios": "",
+    "bmc": "",
+    "driver": "",
+    "vbios": "",
+    "imex": "",
+    "ofed": "",
+    "cx8": "",
+    "bf3": "",
+    "nvlink": "",
+    "oob": "",
+    "psu": ""
+  },
+  "rack_id": "",
+  "power_modules": [],
+  "manual_evidence": {
+    "backplane": "",
+    "boards": "",
+    "fru": "",
+    "redundancy": "",
+    "oob_failover": "",
+    "console": ""
+  },
+  "ranges": {
+    "rack_w": []
+  },
+  "expected": []
+}
