@@ -61,7 +61,7 @@ def parse(argv):
 
 仅在现场允许使用已开机的主机时加 --powered-safe。单独 --start 仅读本地快照。
 只有另加 --install-tools 才会按授权补装缺失软件。功能验证另需现场许可和监护。
-不支持、缺工具或权限不足的项目记为 SKIP。无法确认安全条件时，停止主动验证。
+普通报错只影响相关项目。结束时按托盘列出补测清单。无法确认安全条件时，停止主动验证。
 需要连接设备时，先看 docs/测试详细手册.md 中的运行条件。""",
         epilog="""在交互终端执行 bash run_gb300.sh 可打开菜单。
 运行 bash run_gb300.sh --unit-test 可用模拟数据自检，无需连接设备。""")
@@ -288,13 +288,26 @@ def _maintenance(args, hosts, snapshot, rack):
                  if slot != "T01" and slot not in args.trays and host in powered_off)
 
 
+def _skip(tray, note, modules=None, *, status="SKIP", reason=None):
+    """Keep the actual scope of an omission in the session and each module report."""
+    targets = {"01_gpu": ("GPU0", "GPU1", "GPU2", "GPU3"), "02_comm_nvlink": ("NCCL",),
+               "05_cpu": ("cpu/coverage",), "06_memory": ("memory/coverage",),
+               "07_storage": ("nvme/coverage",), "08_network": ("icmp/coverage",)}
+    devices = ["主动检查"] if modules is None else [
+        dev for module in modules for dev in targets.get(module, ())]
+    for device in devices:
+        tray["rows"].append(dict(tray=tray["tray"], section="function", device=device,
+                                 summary=note, status=status, details={"skip_reason": reason} if reason else {}, evidence=[]))
+
+
 def _active(trays, rack, snapshot, site, folder, args, offline=()):
-    stop = "" if args.functional else "本次仅采集配置和只读状态"
+    stop = ""
     for i, tray in enumerate(trays):
+        if not args.functional:
+            _skip(tray, "本次仅采集配置和只读状态")
+            continue
         if args.trays and tray["tray"] not in args.trays:
-            note = "BMC 确认关机，未访问该托盘" if tray["tray"] in offline else "不在本次指定的功能范围内"
-            tray["rows"].append(dict(tray=tray["tray"], section="function", device="主动检查",
-                                     summary=note, status="SKIP", details={}, evidence=[]))
+            _skip(tray, "BMC 确认关机，未访问该托盘" if tray["tray"] in offline else "不在本次指定的功能范围内")
             continue
         if not stop:
             record = {"checked_at": stamp()}
@@ -302,27 +315,47 @@ def _active(trays, rack, snapshot, site, folder, args, offline=()):
             snapshot, status, stop = _snapshot_gate(args.snapshot, snapshot, rack, site, trays, record, args.modules, offline)
             record.update(status=status, reason=stop)
             if stop:
-                stop = tray["tray"] + " " + stop
+                stop = "进入 " + tray["tray"] + " 前，" + stop
                 rack.add("management", "interlocks/" + tray["tray"], status, stop, evidence="active_snapshots")
                 print("未继续主动验证", stop, flush=True)
         if stop:
-            tray["rows"].append(dict(tray=tray["tray"], section="function", device="主动检查",
-                                     summary=stop, status="SKIP", details={}, evidence=[]))
+            _skip(tray, stop, args.modules)
             continue
-        print(tray["tray"], "单次功能验证", flush=True)
+
         peer = trays[i ^ 1] if not args.trays or preflight.TRAYS[i ^ 1] in args.trays else None
+        limits = preflight.limitations(rack, tray)
+        selected = [m for m in args.modules if m not in limits]
+        for module in args.modules:
+            if module in limits:
+                _skip(tray, limits[module], [module], reason="prerequisite")
+                print(tray["tray"], "跳过", specs.module_title(module), limits[module], flush=True)
+        if not power.ACTIVE_MODULES.intersection(selected):
+            continue
+        if "08_network" not in selected or (peer and "08_network" in preflight.limitations(rack, peer)):
+            peer = None
         plan = preflight.plan(tray, site, i, peer=peer)
-        plan["modules"] = args.modules
-        response = deploy.fetch(i, rack.hosts, active=plan)
+        plan["modules"] = selected
+        print(tray["tray"], "单次功能验证", flush=True)
+        try:
+            response = deploy.fetch(i, rack.hosts, active=plan)
+        except Exception as exc:
+            ctx = Context(tray["tray"], rack.hosts[i], rack.hosts)
+            ctx.add("function", "transport", "UNKNOWN", f"主动操作未收到确认（{type(exc).__name__}）")
+            response = ctx.finish()
         tray["rows"].extend(response["rows"])
         response["raw"]["_session"] = {k: response[k] for k in ("started", "finished", "host", "tray")}
         tray["raw"]["functional"] = response["raw"]
         for row in response["rows"]:
             row["evidence"] = ["functional/" + key for key in row["evidence"]]
         _save_tray(folder, tray)
-        if any(r["status"] in ("UNKNOWN", "FAIL") or r["device"] == "stop" for r in response["rows"]):
-            stop = tray["tray"] + " 功能未完整完成，停止后续主动验证"
+        # A confirmed command error is local. A lost response could leave an
+        # operation in flight. Never dispatch another tray in that case.
+        fatal = next((r for r in response["rows"] if r["device"] in ("stop", "transport")), None)
+        if fatal:
+            stop = f'{tray["tray"]} {fatal["summary"]}，停止后续主动验证'
             print(stop, flush=True)
+            done = {specs.row_module(r) for r in response["rows"]}
+            _skip(tray, "执行情况无法确认。" + stop, [m for m in selected if m not in done], status="UNKNOWN")
 
 
 def blocked(snapshot, rack):
@@ -344,6 +377,8 @@ def show_result(folder, status):
     }[status])
     print("总结报告", folder / names[0])
     print("配置清册", folder / names[4])
+    print("补测清单", folder / names[5])
+    print(report_gen.retest_summary(folder))
 
 
 def rack_progress(trays, functional):
@@ -428,7 +463,14 @@ def collect(args):
                 nodes = dict(zip(preflight.TRAYS, site.get("imex_hosts") or hosts))
                 opts["imex_hosts"] = [h for t, h in nodes.items() if t not in offline]
                 opts["imex_off"] = [nodes[t] for t in offline]
-            return deploy.fetch(i, hosts, args.local, **opts)
+            try:
+                return deploy.fetch(i, hosts, args.local, **opts)
+            except Exception as exc:
+                # Isolation is limited to read-only workers. Keep interrupts
+                # and any errors writing the evidence visible to the operator.
+                ctx = Context(slot, hosts[i], hosts)
+                ctx.add("host", "transport", "UNKNOWN", f"只读采集异常 {type(exc).__name__}，请核查该托盘")
+                return ctx.finish()
 
         with ThreadPoolExecutor(max_workers=3) as pool:
             for data in pool.map(inspect, range(len(hosts))):
@@ -456,9 +498,6 @@ def collect(args):
     show_result(folder, status)
     if args.export_bmc:
         write_export(args.export_bmc, exports.bmc_export(site["rack_id"], trays))
-    summary = report_gen.skip_summary(doc["rows"])
-    if summary:
-        print("已跳过", summary)
     command = f"bash run_gb300.sh --finish {number}"
     if folder.parent != REPO_ROOT / "reports":
         command += " --output " + shlex.quote(str(folder.parent))
