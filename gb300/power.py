@@ -8,7 +8,8 @@ import time
 import xml.etree.ElementTree as ET
 
 GPU_COUNT = 4
-HOST_MODULES = {"05_cpu", "06_memory", "07_storage", "08_network"}
+HOST_ITEMS = {"05_cpu": "cpu", "06_memory": "memory", "07_storage": "nvme", "08_network": "icmp"}
+HOST_MODULES = set(HOST_ITEMS)
 ACTIVE_MODULES = HOST_MODULES | {"01_gpu", "02_comm_nvlink"}
 ALL_MODULES = ACTIVE_MODULES | {"00_env", "03_power"}
 SKIP_REASONS = ("permission", "unsupported", "missing_tool")
@@ -51,6 +52,7 @@ def tiny_once(ctx, source, mode, ids, key):
         ctx.raw[key] = dict(rc=p.returncode, stdout=p.stdout.decode(errors="replace")[:4096],
                             stderr=p.stderr.decode(errors="replace")[:4096])
         data = json.loads(p.stdout)
+        json.dumps(data, allow_nan=False)
         if data["mode"] != mode or data["uuids"] != ids:
             raise ValueError
         if p.returncode == 77:
@@ -62,21 +64,89 @@ def tiny_once(ctx, source, mode, ids, key):
                 return "SKIP", data["message"], data
             return "SKIP", data["message"], {}
         if p.returncode != 0:
+            if (p.returncode != 1 or data["status"] != "FAIL" or
+                    not isinstance(data["message"], str) or not data["message"].strip()):
+                raise ValueError
             return "FAIL", data["message"], data
-        if data["status"] != "PASS" or data["observed"] != expected or data["expected"] != expected:
+        if data["status"] != "PASS" or data["expected"] != expected:
+            raise ValueError
+        if data["observed"] != expected:
             return "FAIL", "结果不一致", data
         return "PASS", ("一次 2×2 FP32 乘法" if mode == "matrix" else "同托盘四卡一次 int32 求和") + "，逐值一致", data
-    except (OSError, ValueError, TypeError, KeyError, subprocess.TimeoutExpired) as exc:
+    except (FileNotFoundError, PermissionError) as exc:
+        ctx.raw[key] = {"error": type(exc).__name__}
+        reason = "permission" if isinstance(exc, PermissionError) else "missing_tool"
+        note = "权限不足，无法启动 Python 子进程" if reason == "permission" else "找不到 Python 子进程的解释器"
+        return "SKIP", note, dict(skip_reason=reason, unavailable="cuda")
+    except Exception as exc:
         ctx.raw.setdefault(key, {"error": type(exc).__name__})
-        return "UNKNOWN", "执行超时或返回证据不完整，停止后续操作", {}
+        note = "子进程超时" if isinstance(exc, subprocess.TimeoutExpired) else "子进程执行或返回证据异常"
+        return "UNKNOWN", f"{note}（{type(exc).__name__}），停止后续操作", {}
 
 
-def _host_can_continue(row, peers):
-    if row["status"] != "SKIP":
-        return row["status"] == "PASS"
-    if row.get("skip_reason") in SKIP_REASONS:
-        return True
-    return row["item"].startswith("icmp/") and row["item"][5:] not in (peers or {})
+def _guard_reason(ctx, ids, key):
+    try:
+        reason = guard(ctx, ids, key)
+    except Exception as exc:
+        reason = f"无法复核 GPU 状态（{type(exc).__name__}）"
+    if reason:
+        for suffix in ("", "_busy", "_hbm"):
+            entry = ctx.raw.get(key + suffix, {})
+            if entry.get("rc"):
+                note = entry.get("skip_note") or f"nvidia-smi 退出码 {entry['rc']}"
+                return f"{reason}。{note}"
+    return reason
+
+
+def _host_once(ctx, functional, plan, modules):
+    prefixes = {prefix for module, prefix in HOST_ITEMS.items() if module in modules}
+    reason = "主机项目未返回记录"
+    try:
+        rows = functional.run(plan["facts"], plan["peers"], modules)
+        if not isinstance(rows, list):
+            raise ValueError
+    except Exception as exc:
+        rows = []
+        reason = f"主机项目执行异常（{type(exc).__name__}），未重试"
+    # Archive only structurally valid rows. Each missing module also gets
+    # its own raw entry so reporting and replay can filter by item.
+    captured, seen, malformed = [], set(), set()
+    for row in rows:
+        item = row.get("item") if isinstance(row, dict) else None
+        if not isinstance(item, str) or not item.partition("/")[2]:
+            malformed.update(prefixes)
+            continue
+        prefix = item.partition("/")[0]
+        if prefix not in prefixes:
+            continue
+        if (row.get("status") not in ("PASS", "SKIP", "FAIL", "INCOMPLETE", "ERROR", "UNKNOWN")
+                or not isinstance(row.get("detail"), str) or not row["detail"].strip()
+                or row.get("skip_reason") not in (None, *SKIP_REASONS, "prerequisite")
+                or not isinstance(row.get("stop_tray", False), bool)):
+            malformed.add(prefix)
+            continue
+        captured.append({key: row[key] for key in ("item", "status", "detail", "skip_reason", "stop_tray")
+                         if key in row})
+        seen.add(prefix)
+    for prefix in sorted((prefixes - seen) | malformed):
+        note = "主机项目返回记录格式不正确" if prefix in malformed else reason
+        captured.append(dict(item=prefix + "/coverage", status="UNKNOWN", detail=note))
+    ctx.raw["host_once"] = captured
+    for row in captured:
+        details = {"skip_reason": row["skip_reason"]} if row.get("skip_reason") else {}
+        ctx.add("function", row["item"], row["status"], row["detail"], details, "host_once")
+    return next((r["detail"] for r in captured if r.get("stop_tray")), "")
+
+
+def _skipped(ctx, modules, reason):
+    for module, prefix in HOST_ITEMS.items():
+        if module in modules:
+            ctx.add("function", prefix + "/coverage", "SKIP", reason)
+    if "01_gpu" in modules:
+        for i in range(GPU_COUNT):
+            ctx.add("function", f"GPU{i}", "SKIP", reason)
+    if "02_comm_nvlink" in modules:
+        ctx.add("function", "NCCL", "SKIP", reason)
 
 
 def run(ctx, functional, source, plan):
@@ -90,9 +160,11 @@ def run(ctx, functional, source, plan):
     nccl_reason = plan.get("nccl_reason", "unsupported")
     if (plan.get("authorized") is not True or not isinstance(ids, list) or len(ids) != GPU_COUNT
             or not all(isinstance(uid, str) and uid for uid in ids) or len(set(ids)) != GPU_COUNT
-            or not isinstance(skip_nccl, str) or (skip_nccl and nccl_reason not in SKIP_REASONS)
+            or not isinstance(skip_nccl, str) or (skip_nccl and nccl_reason not in (*SKIP_REASONS, "prerequisite"))
             or not plan.get("boot") or ctx.read("/proc/sys/kernel/random/boot_id").strip() != plan["boot"]):
-        ctx.add("function", "stop", "UNKNOWN", "未授权或设备身份、启动标识无法核实")
+        reason = "未授权或设备身份、启动标识无法核实"
+        ctx.add("function", "stop", "UNKNOWN", reason)
+        _skipped(ctx, modules, reason)
         return ctx.finish()
     operations = []
     if "01_gpu" in modules:
@@ -100,45 +172,41 @@ def run(ctx, functional, source, plan):
     if "02_comm_nvlink" in modules:
         operations.append(("NCCL", "nccl", ids))
     end = time.monotonic() + 28
-    stop = guard(ctx, ids, "gate_initial")
-    if HOST_MODULES.intersection(modules):
-        if not stop:
-            rows = functional.run(plan["facts"], plan["peers"], modules)
-            ctx.raw["host_once"] = rows
-            for row in rows:
-                details = {"skip_reason": row["skip_reason"]} if row.get("skip_reason") else {}
-                ctx.add("function", row["item"], row["status"], row["detail"], details, "host_once")
-            if not rows or not all(_host_can_continue(row, plan["peers"]) for row in rows):
-                stop = "前置功能异常"
-        else:
-            ctx.add("function", "host_once", "SKIP", stop)
+    stop = _guard_reason(ctx, ids, "gate_initial")
+    if stop:
+        _skipped(ctx, modules, stop)
+        ctx.add("function", "stop", "UNKNOWN", stop)
+        return ctx.finish()
+    local_skip = _host_once(ctx, functional, plan, modules) if HOST_MODULES.intersection(modules) else ""
     unavailable = {}
     if skip_nccl:
         unavailable["nccl"] = (skip_nccl, nccl_reason, None)
     for device, mode, subset in operations:
         key = "once_" + device
-        if not stop and time.monotonic() + 9 > end:
-            stop = "达到单托盘时间预算"
-        if not stop and (mode in unavailable or "cuda" in unavailable):
+        if not stop and not local_skip and (mode in unavailable or "cuda" in unavailable):
             note, reason, evidence = unavailable.get(mode) or unavailable["cuda"]
             ctx.add("function", device, "SKIP", note, {"skip_reason": reason}, evidence)
             continue
-        if not stop:
-            stop = guard(ctx, ids, "gate_" + device)
-            if not stop and time.monotonic() + 9 > end:
-                stop = "达到单托盘时间预算"
-        if stop:
-            ctx.add("function", device, "SKIP", stop)
+        if not stop and not local_skip:
+            if time.monotonic() + 9 <= end:
+                stop = _guard_reason(ctx, ids, "gate_" + device)
+            if time.monotonic() + 9 > end:
+                local_skip = "剩余时间不足以执行本托盘的单次验证"
+        if stop or local_skip:
+            ctx.add("function", device, "SKIP", stop or local_skip)
             continue
         state, note, data = tiny_once(ctx, source, mode, subset, key)
         ctx.add("function", device, state, note, data, key)
         if (state == "SKIP" and data.get("skip_reason") in SKIP_REASONS
                 and data.get("unavailable") in (mode, "cuda")):
             unavailable[data["unavailable"]] = (note, data["skip_reason"], key)
-        elif state != "PASS":
-            stop = "上一步未完成，未重试"
+        elif state == "FAIL" and mode == "matrix":
+            # The child exited and reported a failure. Do not reuse this card in NCCL.
+            unavailable.setdefault("nccl", (f"{device} 单次验证失败，本托盘不做四卡通信", "prerequisite", key))
+        elif state not in ("PASS", "FAIL"):
+            stop = f"{device} {note}"
     if not stop:
-        stop = guard(ctx, ids, "gate_after")
+        stop = _guard_reason(ctx, ids, "gate_after")
     if stop:
         ctx.add("function", "stop", "UNKNOWN", stop)
     return ctx.finish()
