@@ -155,64 +155,124 @@ def _role(text):
     return ""
 
 
+def port_rules(rules, tray):
+    """Validate site policy; tray-specific settings replace the same wildcard selector."""
+    if not isinstance(rules, list):
+        raise ValueError("port_rules 应为网口配置列表")
+    seen, selected = set(), {}
+    for rule in rules:
+        if not isinstance(rule, dict) or set(rule) - {"tray", "role", "device", "rate_gbps", "standby"}:
+            raise ValueError("port_rules 包含无法识别的字段")
+        slot, role, device = rule.get("tray", "*"), rule.get("role"), rule.get("device", "")
+        if (not isinstance(slot, str) or not re.fullmatch(r"\*|T(?:0[1-9]|1[0-8])", slot)
+                or role not in ("cx8", "bf3") or ("device" in rule and
+                (not isinstance(device, str) or not re.fullmatch(r"mlx5_[0-9]+:[1-9][0-9]*", device)))):
+            raise ValueError("port_rules 请核对托盘编号、网卡类型和端口编号")
+        if "standby" in rule:
+            if not device or rule["standby"] is not True or "rate_gbps" in rule:
+                raise ValueError("备用口须指定 device 并填 standby 为 true，不填速率")
+        elif type(rule.get("rate_gbps")) is not int or not 1 <= rule["rate_gbps"] <= 800:
+            raise ValueError("port_rules 的 rate_gbps 应为 1 至 800 之间的整数")
+        selector = device or role
+        if (slot, selector) in seen:
+            raise ValueError("port_rules 中的网口或类型设置重复")
+        seen.add((slot, selector))
+        if slot == tray or (slot == "*" and selector not in selected):
+            selected[selector] = rule
+    return list(selected.values())
+
+
+def _ethernet_fec(ctx, dev, port, iface, logs):
+    # A DPU can expose a host PF without access to the physical FEC counters.
+    status = "unavailable"
+    for tag, options, pattern in (
+            ("stat", ["-S"], r"(?:rx_uncorrectable_blocks_phy|rx_fec_uncorrectable_blocks)"),
+            ("fec", ["-I", "--show-fec"], "Uncorrectable blocks")):
+        key = f"io_{tag}_{dev}_{port}"
+        rc, raw = ctx.cmd(key, ["ethtool", *options, iface], seconds=3)
+        logs.append(key)
+        fec = re.search(r"(?im)^\s*" + pattern + r":\s*([0-9]+)\s*$", raw)
+        if not rc and fec and _number(fec[1]) is not None:
+            return _number(fec[1]), "observed"
+        if rc and getattr(ctx, "raw", {}).get(key, {}).get("skip_reason") not in ("permission", "unsupported"):
+            # Missing ethtool, timeouts and ambiguous I/O errors do not prove
+            # a restricted host PF. Keep the error unless the fallback works.
+            status = "error"
+    return None, status
+
+
 def _port(ctx, dev, port, pci_models, serials, links, logs):
     base = "/sys/class/infiniband/" + dev
-    path = f"{base}/ports/{port}"
+    path, name = f"{base}/ports/{port}", f"{dev}:{port}"
     pci, pci_id = _pci_identity(ctx, base + "/device")
     model = pci_models.get(pci, "")
     role = _role(pci_id + " " + model)
+    rules = {rule.get("device", rule["role"]): rule for rule in getattr(ctx, "port_rules", [])}
+    rule = rules.get(name, rules.get(role, {}))
+    if rule.get("role") != role:
+        rule = {}  # An incorrect role must not turn a live link into a standby.
+    standby = rule.get("standby", False)
+    expected = None if standby else rule.get("rate_gbps", {"cx8": 800, "bf3": 200}.get(role))
     iface = links.get((dev, port), "")
     iface_pci = _pci_identity(ctx, "/sys/class/net/" + iface + "/device")[0] if iface else ""
     rate = re.match(r"^([0-9]+(?:\.[0-9]+)?)\s*Gb/sec\b", _get(ctx, path + "/rate"), re.I)
     state = _get(ctx, path + "/state")
+    layer = _get(ctx, path + "/link_layer")
+    ib = layer.lower() == "infiniband"
     meta = dict(model=model, role=role, pci=pci, pci_id=pci_id, serial=serials.get(pci, ""),
                 firmware=_get(ctx, base + "/fw_ver"), board_id=_get(ctx, base + "/board_id"),
                 node_guid=_get(ctx, base + "/node_guid"), interface=iface, interface_pci=iface_pci,
                 numa_node=_get(ctx, base + "/device/numa_node"), state=state,
-                physical_state=_get(ctx, path + "/phys_state"), link_layer=_get(ctx, path + "/link_layer"),
+                physical_state=_get(ctx, path + "/phys_state"), link_layer=layer, rdma_port=name,
+                standby=standby, expected_rate_gbps=expected,
                 rate_gbps=float(rate[1]) if rate else None, **_pcie(ctx, base + "/device"))
     counts = {key: _number(_get(ctx, path + "/counters/" + key)) for key in
               ("link_downed", "port_rcv_errors", "port_xmit_discards", "symbol_error")}
     counts["fec_uncorrectable"] = None
-    if iface:
+    meta["fec_status"] = "not_applicable" if ib or standby else "unavailable"
+    if iface and not ib and not standby:
         if counts["link_downed"] is None:
             counts["link_downed"] = _number(_get(ctx, "/sys/class/net/" + iface + "/carrier_down_count"))
-        key = f"io_stat_{dev}_{port}"
-        rc, raw = ctx.cmd(key, ["ethtool", "-S", iface], seconds=3)
-        logs.append(key)
-        fec = re.search(r"(?m)^\s*(?:rx_uncorrectable_blocks_phy|rx_fec_uncorrectable_blocks):\s*(\d+)\s*$", raw)
-        if not rc and fec:
-            counts["fec_uncorrectable"] = _number(fec[1])
-        if counts["fec_uncorrectable"] is None:
-            key = f"io_fec_{dev}_{port}"
-            rc, raw = ctx.cmd(key, ["ethtool", "-I", "--show-fec", iface], seconds=3)
-            logs.append(key)
-            fec = re.search(r"(?im)^\s*Uncorrectable blocks:\s*([0-9]+)\s*$", raw)
-            if not rc and fec:
-                counts["fec_uncorrectable"] = _number(fec[1])
+        counts["fec_uncorrectable"], meta["fec_status"] = _ethernet_fec(ctx, dev, port, iface, logs)
     meta["counters"] = counts
-    failed = []
-    unknown = [k for k in ("model", "role", "pci", "firmware", "state", "physical_state",
-                            "interface", "interface_pci", "rate_gbps") if meta[k] in ("", None)]
+    required = ["model", "role", "pci", "firmware", "state", "physical_state"]
+    if not standby:
+        required.append("rate_gbps")
+        if not ib:
+            required.extend(("interface", "interface_pci"))
+    failed, warnings = [], []
+    unknown = [k for k in required if meta[k] in ("", None)]
+    if not ib and layer.lower() != "ethernet":
+        unknown.append("链路类型")
     if pci and iface_pci and pci != iface_pci:
         failed.append("网口与 RDMA 的 PCI 地址不符")
-    if state and not re.fullmatch(r"4:\s*ACTIVE", state, re.I):
-        failed.append("RDMA " + state)
     physical = meta["physical_state"]
+    if standby:
+        warnings.append("现场指定备用口，未验证链路通断和速率")
+    if state and not re.fullmatch(r"4:\s*ACTIVE", state, re.I):
+        if not standby or not re.fullmatch(r"1:\s*DOWN", state, re.I):
+            failed.append("RDMA " + state)
     if physical and not re.fullmatch(r"5:\s*Link[_ ]?Up", physical, re.I):
-        failed.append("物理链路 " + physical)
-    expected = {"cx8": 800, "bf3": 200}.get(role)
+        if not standby or not re.fullmatch(r"1:\s*Sleep|2:\s*Polling|3:\s*Disabled", physical, re.I):
+            failed.append("物理链路 " + physical)
     if expected and rate and meta["rate_gbps"] != expected:
         failed.append(f"协商速率应为 {expected} Gb/s")
-    for key in ("link_downed", "port_rcv_errors", "port_xmit_discards", "fec_uncorrectable"):
-        if counts[key] is None:
-            unknown.append(key)
+    if not standby:
+        for key in ("link_downed", "port_rcv_errors", "port_xmit_discards"):
+            if counts[key] is None:
+                unknown.append(key)
+        if not ib and counts["fec_uncorrectable"] is None:
+            if role == "bf3" and meta["fec_status"] == "unavailable":
+                warnings.append("主机侧未提供 BF3 物理口 FEC 计数，需从 DPU 核对")
+            else:
+                unknown.append("fec_uncorrectable")
     history = [f"{key}={value}" for key, value in counts.items() if value]
-    warnings = ["累计计数需复核 " + "，".join(history)] if history else []
+    if history:
+        warnings.append("累计计数需复核 " + "，".join(history))
     if not meta["serial"]:
         unknown.append("网卡序列号")
-    title = f"{model or pci_id or dev} {iface} {rate[1] if rate else '?'} Gb/s"
-    _record(ctx, "network", dev + ":" + port, title, meta, logs, failed, unknown, warnings)
+    title = f"{model or pci_id or dev} {layer} {iface or name} {rate[1] if rate else '?'} Gb/s"
+    _record(ctx, "network", name, title, meta, logs, failed, unknown, warnings)
     return meta
 
 
@@ -228,8 +288,10 @@ def _network(ctx):
     rc, raw = ctx.cmd("io_rdma", ["rdma", "link", "show"], seconds=4)
     links = {}
     if not rc:
-        for match in re.finditer(r"(?m)^link\s+(mlx5_\d+)/(\d+)\s+.*?\bnetdev\s+([a-zA-Z0-9_][a-zA-Z0-9_.-]*)\s*$", raw):
-            links[match[1], match[2]] = match[3]
+        for line in raw.splitlines():
+            match = re.match(r"^link\s+(mlx5_\d+)/(\d+)\s+.*?\bnetdev\s+([a-zA-Z0-9_][a-zA-Z0-9_.-]*)(?:\s|$)", line)
+            if match:
+                links[match[1], match[2]] = match[3]
     rc, raw = ctx.cmd("io_devlink", ["devlink", "dev", "info"], seconds=4)
     serials = {}
     if not rc:
@@ -274,10 +336,20 @@ def _network(ctx):
             failed.append("要求四个独立 CX-8 设备和两个 BF3 端口")
         else:
             unknown.append("网卡与端口覆盖")
-    if roles[""] or len(interfaces) != 6:
-        unknown.append("全部端口绑定")
+    required_bindings = [p for p in ports if not p["standby"] and p["link_layer"].lower() != "infiniband"]
+    if roles[""] or any(not p["interface"] for p in required_bindings):
+        unknown.append("网卡类型及在用以太网口绑定")
+    by_port = {p["rdma_port"]: p for p in ports}
+    for rule in getattr(ctx, "port_rules", []):
+        name = rule.get("device")
+        if name:
+            if name not in by_port or not by_port[name]["role"]:
+                unknown.append(name + " 现场配置对应的端口")
+            elif by_port[name]["role"] != rule["role"]:
+                failed.append(name + " 网卡类型与现场配置不符")
     _record(ctx, "network", "inventory", f"CX-8 设备 {len(cx)}/4，BF3 端口 {roles['bf3']}/2",
-            {"cx8_devices": sorted(cx), "bf3_ports": roles["bf3"], "interfaces": interfaces},
+            {"cx8_devices": sorted(cx), "bf3_ports": roles["bf3"], "interfaces": interfaces,
+             "rdma_ports": sorted(by_port), "standby": [p["rdma_port"] for p in ports if p["standby"]]},
             logs, failed, unknown)
 
 
