@@ -44,6 +44,14 @@ class RackDeployment(unittest.TestCase):
         self.calls, self.failures = [], {}
         self.terminal = io.StringIO()
 
+    def test_precheck_uses_four_counts_with_an_ordinary_account(self):
+        with patch.object(deploy.subprocess, "run", side_effect=self.ssh), redirect_stdout(self.terminal):
+            self.assertEqual(deploy.check_tools(self.hosts), 0)
+        log = self.terminal.getvalue()
+        self.assertEqual(log.count("18/18"), 4)
+        self.assertNotIn("root", log)
+        self.assertNotIn("可继续只读清点", log)
+
     def ssh(self, cmd, **kwargs):
         self.assertEqual(cmd[0], "ssh")
         self.assertIn("StrictHostKeyChecking=yes", cmd)
