@@ -36,6 +36,7 @@ class RackRun(unittest.TestCase):
                  addresses=[f"10.10.{i}.{n}" for n in range(1, 19)])
             for i in range(6)]
         self.snapshot["captured_at"] = dt.datetime.now(dt.timezone.utc).isoformat()
+        self.after_tray = None
         self.fault = ""
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
@@ -104,7 +105,10 @@ class RackRun(unittest.TestCase):
         self.assertEqual(active["peers"]["net0"]["dst"], f"10.10.0.{(i ^ 1)+1}")
         self.active.append(i)
         ctx = Context(f"T{i+1:02d}", hosts[i], hosts)
-        return gate.run(ctx, SimpleNamespace(run=self.simulate_host), "", active)
+        result = gate.run(ctx, SimpleNamespace(run=self.simulate_host), "", active)
+        if self.after_tray:
+            self.after_tray(i, self.root / "snapshot.json")
+        return result
 
     @staticmethod
     def simulate_host(facts, peers, modules):
@@ -173,6 +177,7 @@ class RackRun(unittest.TestCase):
         self.assertEqual(self.invoke(False), 1)
         self.assertFalse(self.active)
         self.assertFalse(self.actions)
+        self.assertNotIn("active_snapshots", json.loads((self.folder / "raw/RACK.json").read_text()))
         self.assertEqual(session.replay(self.folder), "INCOMPLETE")
 
     def test_one_pass_and_evidence(self):
@@ -185,12 +190,113 @@ class RackRun(unittest.TestCase):
             expected.extend((tray, "matrix", [uid]) for uid in cards(i))
             expected.append((tray, "nccl", cards(i)))
         self.assertEqual(self.actions, expected)
+        gates = json.loads((self.folder / "raw/RACK.json").read_text())["active_snapshots"]
+        self.assertEqual(list(gates), list(app.preflight.TRAYS))
+        self.assertTrue(all(g["status"] == "PASS" and not g["changed"] for g in gates.values()))
         self.assertEqual(session.replay(self.folder), "PASS")
         raw = self.folder / "raw" / "T18.json"
         self.assertIn("once_NCCL", json.loads(raw.read_text())["functional"])
         raw.write_text("{}")
         with self.assertRaises(ValueError):
             session.replay(self.folder)
+
+    def test_rolling_export_preserves_original_and_rechecks_each_tray(self):
+        start = dt.datetime.now(dt.timezone.utc) - dt.timedelta(seconds=60)
+        self.snapshot["captured_at"] = start.isoformat()
+
+        def refresh(i, path):
+            if i % 2 == 0:
+                next_time = (start + dt.timedelta(seconds=i+1)).isoformat()
+                tmp = path.with_suffix(".tmp")
+                tmp.write_text(json.dumps(dict(self.snapshot, rack_w=1001+i, captured_at=next_time)))
+                tmp.replace(path)
+
+        self.after_tray = refresh
+        self.assertEqual(self.invoke(), 0)
+        self.assertEqual(self.active, list(range(18)))
+        raw = json.loads((self.folder / "raw/RACK.json").read_text())
+        self.assertEqual(raw["management"], self.snapshot)
+        gates = raw["active_snapshots"]
+        self.assertEqual(gates["T01"]["rack_w"], 1000)
+        self.assertEqual(gates["T02"]["changed"], ["captured_at", "rack_w"])
+        self.assertEqual(gates["T03"]["changed"], [])
+        self.assertEqual(gates["T18"]["rack_w"], 1017)
+        self.assertEqual(session.replay(self.folder), "PASS")
+
+    def test_changed_export_stops_before_next_action(self):
+        start = dt.datetime.now(dt.timezone.utc) - dt.timedelta(seconds=60)
+        self.snapshot["captured_at"] = start.isoformat()
+        bmc = self.snapshot["bmc"]
+        for change, expected in (
+                (dict(operation_permitted=False), 1), (dict(interlocks_ok=False), 2),
+                (dict(operation_permitted=1), 1), (dict(rack_w=2100), 2), (dict(rack_w=None), 1),
+                (dict(rack_id="other"), 2), (dict(bmc=[dict(bmc[0], serial="new"), *bmc[1:]]), 1),
+                (dict(bmc=[dict(bmc[0], health="FAULT"), *bmc[1:]]), 2),
+                (dict(rack_w=1020, captured_at=start.isoformat()), 1),
+                (dict(captured_at=(start - dt.timedelta(seconds=1)).isoformat()), 1),
+                (dict(captured_at=(start + dt.timedelta(seconds=300)).isoformat()), 1),
+                (dict(captured_at=start.replace(tzinfo=None).isoformat()), 1)):
+            with self.subTest(fields=list(change), expected=expected):
+                new = dict(self.snapshot, captured_at=(start + dt.timedelta(seconds=1)).isoformat())
+                new.update(change)
+                self.after_tray = lambda i, path: path.write_text(json.dumps(new))
+                self.assertEqual(self.invoke(), expected)
+                self.assertEqual(self.active, [0])
+                self.assertEqual(len(self.actions), 5)
+                gates = json.loads((self.folder / "raw/RACK.json").read_text())["active_snapshots"]
+                self.assertEqual(list(gates), ["T01", "T02"])
+                self.assertTrue(gates["T02"]["reason"])
+                if expected == 2:
+                    self.assertEqual(gates["T02"]["status"], "FAIL")
+                    self.assertTrue(gates["T02"]["faults"])
+                self.assertTrue(any(r["tray"] == "T18" and r["status"] == "SKIP" for r in self.result))
+
+    def test_bad_export_does_not_leak_or_resume(self):
+        for bad in (None, "{", '{"token": "do-not-save"}'):
+            with self.subTest(bad=bad):
+                self.after_tray = lambda i, path: path.unlink() if bad is None else path.write_text(bad)
+                self.assertEqual(self.invoke(), 1)
+                self.assertEqual(self.active, [0])
+                raw = (self.folder / "raw/RACK.json").read_text()
+                self.assertNotIn("do-not-save", raw)
+                self.assertEqual(json.loads(raw)["active_snapshots"]["T02"]["status"], "UNKNOWN")
+
+    def test_snapshot_older_than_latest_is_rejected_even_if_newer_than_start(self):
+        start = dt.datetime.now(dt.timezone.utc) - dt.timedelta(seconds=60)
+        self.snapshot["captured_at"] = start.isoformat()
+
+        def refresh(i, path):
+            moment = (start + dt.timedelta(seconds=10-i)).isoformat()
+            path.write_text(json.dumps(dict(self.snapshot, captured_at=moment)))
+
+        self.after_tray = refresh
+        self.assertEqual(self.invoke(), 1)
+        self.assertEqual(self.active, [0, 1])
+        self.assertEqual(session.replay(self.folder), "INCOMPLETE")
+
+    def test_elapsed_time_still_limits_static_and_refreshed_exports(self):
+        start = dt.datetime.now(dt.timezone.utc)
+        self.snapshot["captured_at"] = start.isoformat()
+
+        class Clock(dt.datetime):
+            @classmethod
+            def now(cls, tz=None):
+                return moment.astimezone(tz)
+
+        for refresh, limit in ((False, 13), (True, 18)):
+            moment = start
+
+            def advance(i, path):
+                nonlocal moment
+                moment += dt.timedelta(seconds=20)
+                if refresh:
+                    path.write_text(json.dumps(dict(self.snapshot, captured_at=moment.isoformat())))
+
+            self.after_tray = advance
+            with self.subTest(refresh=refresh), patch.object(app.preflight, "dt", SimpleNamespace(
+                    datetime=Clock, timezone=dt.timezone)):
+                self.assertEqual(self.invoke(), 0 if refresh else 1)
+                self.assertEqual(self.active, list(range(limit)))
 
     def test_faults_before_active_phase(self):
         for fault, expected in (("offline", 1), ("first_offline", 1), ("bad_imex", 1),
