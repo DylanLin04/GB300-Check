@@ -1,0 +1,167 @@
+"""No real fetches. Exercise the TLS call boundary and immutable sample responses."""
+import json
+import ssl
+import threading
+import time
+import unittest
+from unittest.mock import patch
+
+from gb300 import redfish
+
+
+class Reply:
+    def __init__(self, item):
+        self.status = item if type(item) is int else 200
+        self.payload = item if isinstance(item, bytes) else json.dumps(item).encode()
+
+    def read1(self, limit):
+        part, self.payload = self.payload[:limit], self.payload[limit:]
+        return part
+
+    def close(self):
+        pass
+
+
+def link(path):
+    return {"@odata.id": "/redfish/v1/" + path}
+
+
+class Offline(unittest.TestCase):
+    def setUp(self):
+        self.url = "https://bmc.example.invalid"
+        self.docs = {}
+        self.tls = []
+        self.raw = {}
+        self.calls = []
+        self.rows = {}
+        self.sock = None
+
+        def endpoint(host, port, timeout, context):
+            self.tls.append((host, port, timeout, context))
+            return self
+        fake = patch.object(redfish.http.client, "HTTPSConnection", endpoint)
+        fake.start()
+        self.addCleanup(fake.stop)
+        for kind in ("Systems", "Managers"):
+            self.docs[kind] = {"Members": [link(kind + "/1")]}
+            self.docs[kind + "/1"] = self.info(kind)
+        self.docs["Systems/1"].update(PowerState="Off", Oem={"Password": "private"},
+                                       UserName="private", HostName="private")
+        for kind in ("Memory", "Storage", "Processors", "NetworkInterfaces"):
+            path = "Systems/1/" + kind
+            self.docs["Systems/1"][kind] = link(path)
+            self.docs[path] = {"Members": [link(path + "/2")]}
+            self.docs[path + "/2"] = self.info(kind)
+        self.docs["Systems/1/Storage/2"]["Drives"] = [link("Chassis/C/Drives/3")]
+        self.docs["Chassis/C/Drives/3"] = self.info("Disk")
+        self.docs["Systems/1"]["PCIeDevices"] = [link("Chassis/C/PCIeDevices/4")]
+        self.docs["Chassis/C/PCIeDevices/4"] = self.info("Adapter")
+
+    def info(self, model):
+        return dict(Model=model, SerialNumber="SN-" + model, FirmwareVersion="1.0",
+                    Status={"Health": "OK", "State": "Enabled"})
+
+    def add(self, section, device, status, summary, details, evidence):
+        self.assertEqual((section, evidence), ("redfish", "redfish"))
+        self.rows[device] = status, summary, details
+
+    def connect(self):
+        self.sock = self
+
+    def settimeout(self, timeout):
+        self.timeout = timeout
+
+    def close(self):
+        self.sock = None
+
+    def request(self, method, path, headers):
+        self.calls.append((method, path))
+        self.path = path.removeprefix(redfish.ROOT)
+
+    def getresponse(self):
+        return Reply(self.docs.get(self.path, 404))
+
+    def inspect(self):
+        redfish.collect(self, self.url, "reader", "synthetic-key")
+        return {key: row[0] for key, row in self.rows.items()}
+
+    def test_inventory_https_and_redaction(self):
+        self.docs["Managers/1"]["Revision"] = "do-not-save-synthetic-key"
+        results = self.inspect()
+        self.assertEqual(set(results.values()), {"PASS"})
+        self.assertEqual(len(results), 8)
+        self.assertEqual(self.rows["Systems01"][2]["power_state"], "Off")
+        self.assertEqual(self.rows["Drives01"][2]["model"], "Disk")
+        self.assertEqual(self.rows["PCIeDevices01"][2]["model"], "Adapter")
+        self.assertEqual(self.tls[0][:3], ("bmc.example.invalid", 443, 2))
+        self.assertTrue(self.tls[0][3].check_hostname)
+        self.assertEqual(self.tls[0][3].verify_mode, ssl.CERT_REQUIRED)
+        self.assertEqual({method for method, _ in self.calls}, {"GET"})
+        for secret in ("reader", "synthetic-key", "private", "Authorization", "Basic "):
+            self.assertNotIn(secret, str((self.raw, self.rows)))
+
+    def test_only_fixed_paths_and_origin(self):
+        for uri in ("http://bmc.example.invalid", "https://user@host", "https://host/x",
+                    "https://host?query", "https://host#fragment", "https://host:99999",
+                    "https://host:0", "https://host/ ", "https://host\\path"):
+            self.url = uri
+            self.assertEqual(self.inspect(), {"access": "UNKNOWN"})
+        self.assertFalse(self.tls)
+        self.url = "https://bmc.example.invalid"
+        for address in ("https://other.example.invalid/redfish/v1/Systems/1",
+                        "//other.invalid/redfish/v1/Systems/1",
+                        "/redfish/v1/Systems/1/Actions/Reset", "/redfish/v1/Systems/..",
+                        "/redfish/v1/Systems/%2e%2e", "/redfish/v1/Managers/2",
+                        "/redfish/v1/Systems/1?access=secret", "/redfish/v1/Systems/2#x"):
+            self.docs["Systems"] = {"Members": [{"@odata.id": address}]}
+            self.calls.clear()
+            self.assertIn("UNKNOWN", self.inspect().values())
+            self.assertTrue(all(p in ("/redfish/v1/Managers", "/redfish/v1/Systems",
+                                      "/redfish/v1/Managers/1") for _, p in self.calls))
+
+    def test_auth_redirect_and_response_limits(self):
+        self.docs["Managers"] = 401
+        self.assertEqual(self.inspect(), {"access": "UNKNOWN"})
+        self.assertEqual(len(self.calls), 1)
+        self.docs["Managers"] = 302
+        self.docs["Systems"] = b" " * redfish.MAX_BYTES + b"{}"
+        self.calls.clear()
+        self.assertEqual(set(self.inspect().values()), {"UNKNOWN"})
+        self.assertEqual(len(self.calls), 2)
+
+    def test_duplicate_links_and_invalid_types(self):
+        self.docs["Systems"]["Members"].append(link("Systems/1"))
+        self.docs["Systems/1/Processors/2"]["Model"] = 25
+        result = self.inspect()
+        self.assertEqual(result["Systems/gap1"], "UNKNOWN")
+        self.assertEqual(result["Processors01"], "UNKNOWN")
+        self.assertEqual(self.calls.count(("GET", "/redfish/v1/Systems/1")), 1)
+
+    def test_capped_walk(self):
+        with patch.object(redfish, "MAX_REQUESTS", 4):
+            result = self.inspect()
+        self.assertEqual(len(self.calls), 4)
+        self.assertEqual(result["access"], "UNKNOWN")
+
+    def test_timeout(self):
+        wait = threading.Event()
+        try:
+            with patch.object(redfish, "TIME_LIMIT", 0.02), patch.object(self, "connect", lambda: wait.wait(2)):
+                start = time.monotonic()
+                self.assertIn("UNKNOWN", self.inspect().values())
+                self.assertLess(time.monotonic() - start, 1)
+        finally:
+            wait.set()
+
+    def test_status_unknown_and_faults(self):
+        self.docs["Systems/1/Memory/2"]["Status"]["HealthRollup"] = "Critical"
+        self.docs["Chassis/C/Drives/3"]["Status"]["Health"] = "Warning"
+        del self.docs["Systems/1/Processors/2"]["Status"]
+        self.docs["Systems/1/NetworkInterfaces/2"]["Status"]["State"] = "Disabled"
+        del self.docs["Managers/1"]["FirmwareVersion"]
+        result = self.inspect()
+        self.assertEqual(result["Memory01"], "FAIL")
+        self.assertEqual(result["Drives01"], "WARN")
+        self.assertEqual(result["Processors01"], "UNKNOWN")
+        self.assertEqual(result["Managers01"], "UNKNOWN")
+        self.assertEqual(result["NetworkInterfaces01"], "UNKNOWN")
