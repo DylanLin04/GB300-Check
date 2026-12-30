@@ -4,6 +4,7 @@
 """
 import csv
 from collections import Counter, defaultdict
+import ipaddress
 import math
 import re
 import uuid
@@ -292,19 +293,49 @@ def _topology(ctx):
     ctx.add("fabric", "拓扑", status, note, dict(paths=paths, numa=numa), "gpu_topo")
 
 
+def _node_address(host):
+    if re.fullmatch(r"[0-9.]+", host):
+        try:
+            ip = ipaddress.IPv4Address(host)
+        except ValueError:
+            return False
+        return not (ip.is_unspecified or ip.is_multicast or ip.is_reserved or ip.is_loopback)
+    return (len(host) <= 253 and all(
+        re.fullmatch(r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?", label)
+        for label in host.split(".")))
+
+
+def _imex_nodes(ctx, off):
+    expected = getattr(ctx, "imex_hosts", None)
+    if off or (expected and expected != ctx.hosts):
+        return expected or ctx.hosts, "imex_hosts", ""
+    if len(ctx.hosts) != 18:
+        return ctx.hosts, "hosts.txt", ""
+    # Check the local service's independent configuration. Never derive the
+    # expected node list from the same status output being tested.
+    rc, text = ctx.cmd("gpu_imex_nodes", ["cat", "/etc/nvidia-imex/nodes_config.cfg"], seconds=2)
+    if rc:
+        return ctx.hosts, "hosts.txt", "未读到 IMEX 节点文件，按 SSH 地址核对"
+    hosts = [s for line in text.splitlines() if (s := line.partition("#")[0].strip())]
+    if len(hosts) != 18 or len({h.lower() for h in hosts}) != 18 or not all(map(_node_address, hosts)):
+        return [], "nodes_config.cfg", "IMEX 节点文件未识别出 18 个不同地址"
+    return hosts, "nodes_config.cfg", ""
+
+
 def _imex(ctx):
     rc, text = ctx.cmd("gpu_imex", ["nvidia-imex-ctl", "-N"], seconds=5)
     text = strip_ansi(text)
     domains = re.findall(r"(?im)^\s*Domain State\s*:\s*(\S+)", text)
     nodes = [s for s in text.splitlines() if re.match(r"^\s*Node\s+#\d+\b", s, re.I)]
     missing, down = [], []
-    expected = getattr(ctx, "imex_hosts", None) or ctx.hosts
+    off = getattr(ctx, "imex_off", [])
+    expected, source, address_note = _imex_nodes(ctx, off)
     ids = [int(re.match(r"^\s*Node\s+#(\d+)", line, re.I)[1]) for line in nodes]
     matches = set()
-    off = getattr(ctx, "imex_off", [])
+    names = [re.split(r"\bVersion\s*:", line, flags=re.I)[0] for line in nodes]
     for host in [*expected, *off]:
         pattern = r"(?<![\w.-])" + re.escape(host) + r"(?![\w.-])"
-        rows = [line for line in nodes if re.search(pattern, line, re.I)]
+        rows = [line for line in names if re.search(pattern, line, re.I)]
         if host in off and not rows:
             continue
         if len(rows) != 1:
@@ -324,12 +355,18 @@ def _imex(ctx):
         status, note = "FAIL", "IMEX 域异常或节点未就绪"
     elif rc:
         status, note = "UNKNOWN", "IMEX 查询失败"
-    elif len(domains) != 1 or missing or len(nodes) != len(matches) or len(set(ids)) != len(nodes):
+    elif not expected or len(domains) != 1 or missing or len(nodes) != len(matches) or len(set(ids)) != len(nodes):
         status, note = "UNKNOWN", "IMEX 域或节点清单无法核对"
     else:
         status, note = "PASS", f"IMEX 域 UP，{len(expected)} 台就绪"
+    if address_note:
+        note += "，" + address_note
+    evidence = ["gpu_imex"]
+    if source == "nodes_config.cfg":
+        evidence.append("gpu_imex_nodes")
     ctx.add("fabric", "IMEX", status, note,
-            dict(domains=domains, query_failed=bool(rc), node_count=len(nodes), expected=expected, off=off, missing=missing, down=down), "gpu_imex")
+            dict(domains=domains, query_failed=bool(rc), node_count=len(nodes), expected=expected,
+                 off=off, missing=missing, down=down, source=source), evidence)
 
 
 def collect(ctx):
