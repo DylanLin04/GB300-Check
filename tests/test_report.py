@@ -73,7 +73,7 @@ class TestReport(unittest.TestCase):
         self.assertEqual(entries[1]["模块"], "02_comm_nvlink")
         self.assertEqual(entries[1]["证据文件"], "raw/T03.json")
         self.assertEqual(entries[1]["证据键"], "functional/once_NCCL")
-        self.assertIn("批准版本", entries[1]["建议处理"])
+        self.assertIn("离线包和预装项", entries[1]["建议处理"])
         self.assertIn("权限不足", entries[2]["原因"])
         self.assertIn("前置条件", entries[5]["原因"])
         for entry in entries:
@@ -145,6 +145,63 @@ class TestReport(unittest.TestCase):
         source.write_text('{"unexpected":true}', encoding="utf-8")
         with self.assertRaises(ValueError):
             evidence.replay(self.path, pack=True)
+
+    def test_automatic_inventory_without_manual_fields_or_management_claims(self):
+        doc = session()
+        doc.pop("rack_id")
+        doc["rows"] = [r for r in doc["rows"] if r["section"] != "management"]
+        for r in doc["rows"]:
+            if r["section"] == "function" and r["device"] in report.GPUS:
+                r["details"]["observed"] = {"shape": [64, 64], "checked": 4096, "mismatches": 0}
+        doc["rows"].append(row("T01", "network", "mlx5_1:1", interface="ens1", ipv4_cidrs=["10.1.2.3/24"]))
+        for key in ("nvlink", "oob", "psu", "rack_w", "bf3"):
+            doc["rows"].append(dict(row("RACK", "management", key, "SKIP"), summary="无独立管理数据"))
+        status, md = self.run_report(doc)
+        self.assertEqual(status, "INCOMPLETE")
+        for text in (md, (self.path / self.names[1]).read_text(encoding="utf-8")):
+            self.assertIn("矩阵校验通过 72/72 张卡", text)
+            self.assertIn("64×64 FP32", text)
+            self.assertIn("逐项核对 4096 个结果", text)
+            self.assertIn("四卡 NCCL 求和通过 18/18 台", text)
+        inventory = (self.path / self.names[2]).read_text(encoding="utf-8")
+        self.assertIn("ens1 | 10.1.2.3/24", inventory)
+        for word in ("机柜编号", "站点配置", "人工凭证", "重新确认许可", "批准的版本清单"):
+            self.assertNotIn(word, md + inventory)
+        entries = self.checklist()
+        self.assertEqual(len(entries), 5)
+        self.assertTrue(all(e["处理类别"] == "未执行" and "管理接口" in e["建议处理"] for e in entries))
+
+    def test_matrix_difference_and_legacy_records(self):
+        doc = session()
+        status, md = self.run_report(doc)
+        self.assertEqual(status, "PASS")
+        self.assertIn("R-1", md)
+        self.assertNotIn("64×64", md)
+        for r in doc["rows"]:
+            if r["tray"] == "T15" and r["device"] == "GPU3":
+                r.update(status="FAIL", summary="计算结果不一致", details={"observed": {
+                    "shape": [64, 64], "checked": 4096, "mismatches": 1,
+                    "first_mismatch": {"row": 0, "col": 63, "expected": 12, "observed": None}}})
+            if r["tray"] == "T15" and r["device"] == "NCCL":
+                r.update(status="SKIP", summary="单卡验证失败")
+        status, md = self.run_report(doc)
+        self.assertEqual(status, "FAIL")
+        self.assertIn("矩阵校验通过 71/72 张卡", md)
+        self.assertIn("四卡 NCCL 求和通过 17/18 台", md)
+        self.assertIn("[0, 63]，预期 12，实测 非有限值", self.checklist()[0]["原因"])
+        self.assertEqual(self.checklist()[1]["处理类别"], "未执行")
+
+    def test_physical_port_without_ip_is_skipped(self):
+        doc = session()
+        item = next(r for r in doc["rows"] if r["tray"] == "T17" and r["device"] == "icmp/eth5")
+        item.update(device="icmp/mlx5_5:1", status="SKIP", summary="无 IP 接口")
+        status, md = self.run_report(doc)
+        self.assertEqual(status, "INCOMPLETE")
+        self.assertIn("T17 | 144/144 | 2/2 | 4/4 | PASS | 3/3 | 5/6", md)
+        self.assertEqual(len(self.checklist()), 1)
+        self.assertEqual(self.checklist()[0]["部件"], "icmp/mlx5_5:1")
+        item.update(status="PASS")
+        self.assertEqual(self.run_report(doc)[0], "INCOMPLETE")
 
     def test_precedence_and_scope(self):
         doc = session()
