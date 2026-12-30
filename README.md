@@ -90,15 +90,37 @@ echo "解压完成"
 
 ## 3. 核对 18 台主机
 
-先把 `hosts.txt` 和 `site.json` 放到 T01 的 `/opt/gb300-check/configs/`。第 4 步开始前，再把最新的 `rack_devices.json` 放到同一目录。[按模板填写](docs/测试详细手册.md#现场配置)
+**① 在 T01 复制两份模板。** 解压后执行下面这段，生成 `hosts.txt` 和 `site.json`。已有同名文件会保留。`rack_devices.json` 等第 4 步再准备。
 
-| 文件名 | 里面写什么 |
-|---|---|
-| `hosts.txt` | 18 个管理地址，每行一个，按 T01 到 T18 排列 |
-| `site.json` | 本柜编号、交付清单、批准的版本和功率范围、实际接线和网络地址 |
-| `rack_devices.json` | 管理系统刚导出的交换托盘、电源、联锁和各台设备状态。[分开导出时这样合并](docs/测试详细手册.md#合并管理快照) |
+```bash
+cd /opt/gb300-check/configs &&
+umask 077 &&
+(test -e hosts.txt || cp -n hosts.txt.example hosts.txt) &&
+(test -e site.json || cp -n site.example.json site.json)
+```
 
-**先确认整柜已开机、空闲且可安全操作，并已取得运行许可。不要为运行脚本自行开机。**
+**② 填写 18 台计算托盘的管理 IP。** 打开 `/opt/gb300-check/configs/hosts.txt`，把 `192.0.2.1` 到 `192.0.2.18` 全部换成实际用于 SSH 登录的管理 IPv4 地址或主机名。**按 T01 到 T18 的顺序，一行一个，第一行是 T01 本机。** 不填 BMC 地址、托盘编号、账号或端口。
+
+如果用 `nano`，执行 `nano /opt/gb300-check/configs/hosts.txt` 打开文件。改好后按 **Ctrl+O → 回车 → Ctrl+X** 保存并退出。也可用其他文本编辑器。
+
+**③ 填写本柜的交付信息。** 用同样的方法打开 `/opt/gb300-check/configs/site.json`（`nano /opt/gb300-check/configs/site.json`）。对照交付清单填写，保留字段名，只改右边的值。
+
+- `rack_id` 填机柜编号。例如柜号是 `R01`，就把 `"rack_id": ""` 改成 `"rack_id": "R01"`。
+- `power_modules` 填全部整流模块序列号，格式如 `["SN001", "SN002"]`。按本柜实际数量填写，每个序列号只填一次。
+- `ranges` 里的 `rack_w` 填批准的整柜输入功率范围（W）。在 `[]` 内先写下限，再写上限，两个数字用英文逗号分隔，不写单位。
+- `firmware` 填批准的版本号，`manual_evidence` 填凭证编号。没有依据时保留空值。[逐项填写说明](docs/测试详细手册.md#设备固件与人工凭证)
+- IMEX 使用独立网络时，在 `imex_hosts` 按同一顺序填 [18 个专网地址](docs/测试详细手册.md#托盘清单与运行路径)。有分支线、备用口或需要检查 IP 通断时，按[接线表填写网口配置](docs/测试详细手册.md#外部网络)。
+
+**④ 保存后，用当前账号核对文件。** 入口命令前不用加 `sudo`。
+
+```bash
+cd /opt/gb300-check &&
+bash run_gb300.sh --deploy
+```
+
+第一次执行时，看到 `托盘清单 18 站点配置 已读取 管理快照 未提供` 就可以继续。此时只核对本地文件，尚未连接主机。若提示地址重复或格式错误，改好后再执行上面的命令。
+
+**⑤ 预检 18 台主机。** 先确认整柜已开机、空闲且可安全操作，并已取得运行许可。**不要为运行脚本自行开机。**
 
 按已获准的采集方式，**只复制下表中对应的一行**，在 T01 执行。后面继续用这个终端，重新登录时要再选一次。
 
@@ -107,7 +129,7 @@ echo "解压完成"
 | 允许通过 SSH 直接用 root 登录各托盘 | `unset GB300_SUDO && export SSH_USER=root` |
 | 已授权当前账号在各托盘使用非交互 sudo | `unset SSH_USER && export GB300_SUDO=1` |
 
-接着执行预检。此步只查环境，不安装软件。
+在同一终端执行下面这段。此步通过 SSH 检查 18 台主机的环境，不安装软件。
 
 ```bash
 cd /opt/gb300-check &&
@@ -120,7 +142,12 @@ bash run_gb300.sh --deploy --powered-safe
 
 ## 4. 开始整柜检查
 
-放好最新的 `rack_devices.json`，核对柜号和时间。**以下两种方式只选一种。** 看到“本次测试编号”就记下来，等到屏幕显示整柜自动总评。
+**先保存本柜最新的管理快照。** 从机柜管理系统导出最新记录，按 [rack_devices.example.json](configs/rack_devices.example.json) 的格式整理，保存为 T01 上的 `/opt/gb300-check/configs/rack_devices.json`。分开导出时，按[合并管理快照](docs/测试详细手册.md#合并管理快照)操作。
+
+- `rack_id` 必须和 `site.json` 中的柜号一致。`captured_at` 填带时区的实际采集时间，`rack_w` 填当时的整柜输入功率读数（W）。
+- 按实际记录填写供电、联锁、运行许可及交换托盘、带外交换机、BF3、整流模块和 BMC 的状态。**不要直接把模板改名使用。** [字段和设备数量](docs/测试详细手册.md#机柜管理接口)
+
+**以下两种方式只选一种。** 看到“本次测试编号”就记下来，等到屏幕显示整柜自动总评。
 
 **只查配置和互联状态**，执行这一条。
 
