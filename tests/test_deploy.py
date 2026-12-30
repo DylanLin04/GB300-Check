@@ -45,11 +45,12 @@ class RackDeployment(unittest.TestCase):
         self.calls, self.failures = [], {}
         self.terminal = io.StringIO()
 
-    def test_precheck_uses_four_counts_with_an_ordinary_account(self):
+    def test_precheck_uses_five_counts_with_an_ordinary_account(self):
         with patch.object(deploy.subprocess, "run", side_effect=self.ssh), redirect_stdout(self.terminal):
             self.assertEqual(deploy.check_tools(self.hosts), 0)
         log = self.terminal.getvalue()
-        self.assertEqual(log.count("18/18"), 4)
+        self.assertEqual(log.count("18/18"), 5)
+        self.assertIn("权限预检无已知缺项 18/18", log)
         self.assertNotIn("root", log)
         self.assertNotIn("可继续只读清点", log)
 
@@ -58,6 +59,9 @@ class RackDeployment(unittest.TestCase):
         self.assertIn("StrictHostKeyChecking=yes", cmd)
         host = cmd[-2]
         if "input" in kwargs:
+            if kwargs["timeout"] == 18:
+                self.assertIn(b"device_gaps()", kwargs["input"])
+                return subprocess.CompletedProcess(cmd, 0, b'{"user":"u","gaps":[],"password":false,"checked":1}', b"")
             self.assertEqual(kwargs["input"], deploy._PROBE)
             self.assertEqual(kwargs["timeout"], 16)
             row = self.profiles[host]
