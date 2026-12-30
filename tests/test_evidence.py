@@ -32,7 +32,7 @@ class TransportTest(unittest.TestCase):
                    ({"missing": ["nvme"], "missing_libs": ["libcuda.so.1"]}, "")]
         with redirect_stdout(io.StringIO()) as output:
             transport._preparation(results)
-        offline, onsite = output.getvalue().split("请现场管理员核对")
+        offline, onsite = output.getvalue().split("需核对预装项、命令路径和库路径")
         self.assertIn("nvme-cli T01、T02", offline)
         self.assertIn("libnccl2 T01", offline)
         self.assertEqual(offline.count("iproute2"), 1)
