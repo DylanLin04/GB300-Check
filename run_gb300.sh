@@ -7,32 +7,43 @@ if (( $# == 0 )); then
   if [[ ! -t 0 ]]; then run_module --help; fi
   cat <<'MENU'
 NVIDIA GB300 NVL72 整柜检查
-现场只登录第一台计算托盘（T01）。主机检查直接在 Linux 裸机运行，无需容器镜像。
-菜单中的操作不要求 root。读取设备需相应权限，程序不会自动提权。
+现场只登录 T01，由 T01 统一调度全部 18 台计算托盘。
 
-  联网电脑    1. 制作离线包和校验文件           --prepare
-  现场 T01    2. 核对程序和本地配置             --deploy
-              3. 读取机柜管理快照，生成报告     --start
-              4. 校验并打包最近一次检查的结果   --finish
+  联网电脑    1. 下载 ARM64 软件，制作整柜离线包
+  现场 T01    2. 预检 18 台主机的环境和工具，不安装软件
+              3. 只读清点整柜，生成报告
+              4. 输入本次测试编号，校验并打包结果
 
-  其他操作    5. 查看模块编号、脚本和结果目录   --list
-              6. 用模拟数据检查程序             --unit-test
+  其他操作    5. 查看模块和检查范围
+              6. 用模拟数据检查程序
+              7. 只核对本地机柜管理快照
+              8. 只核对 T01 的配置文件
               0. 退出
 
-每次选一项。菜单不连接设备。要打包指定批次，请退出后运行
-bash run_gb300.sh --finish 测试编号
-主机清点和单次功能验证的条件及命令见 docs/测试详细手册.md。
+选 2 或 3 会通过内网访问 18 台主机，需现场确认已获准安全运行。
+离线补装和单次功能验证另见 docs/测试详细手册.md。
 MENU
   read -r -p "请输入操作编号 > " choice
   case "$choice" in
     1) set -- --prepare ;;
-    2) set -- --deploy ;;
-    3) set -- --start ;;
-    4) set -- --finish ;;
+    2|3)
+      read -r -p "已获准访问整柜，且所有主机已开机、空闲、可安全运行？输入 18 确认，其他输入退出 > " answer
+      [[ "$answer" == 18 ]] || exit 0
+      if [[ "$choice" == 2 ]]; then
+        set -- --deploy --powered-safe
+      else
+        set -- --start --powered-safe
+      fi ;;
+    4)
+      read -r -p "请输入本次测试编号 > " number
+      [[ "$number" =~ ^[0-9]{8}_[0-9]{6}(_[0-9]{6})?$ ]] || { echo '请核对本次测试编号。'; exit 2; }
+      set -- --finish "$number" ;;
     5) set -- --list ;;
     6) set -- --unit-test ;;
+    7) set -- --start ;;
+    8) set -- --deploy ;;
     0) exit 0 ;;
-    *) echo '请输入 0 到 6 中的一个数字。' >&2; exit 2 ;;
+    *) echo '请输入 0 到 8 中的一个数字。' >&2; exit 2 ;;
   esac
 fi
 case "$1" in
