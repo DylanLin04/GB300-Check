@@ -47,13 +47,13 @@ def check_platform():
 
 def inventory():
     if command("dpkg", "--audit").strip():
-        raise ValueError("系统存在未完成的软件包操作，请管理员先核对")
+        raise ValueError("系统存在未完成的软件包操作，请先核对 dpkg --audit 的输出")
     installed = set()
     for row in command("dpkg-query", "-W", "-f=${Package} ${Architecture} ${db:Status-Status}\\n").splitlines():
         name, arch, state = row.split()
         if state == "installed" and arch in ("arm64", "all"):
             installed.add(name)
-    # 保留管理员提供的同名程序和系统可见的 NCCL，不覆盖现场版本。
+    # 保留已有的同名程序和系统可见的 NCCL。
     available = set()
     for name, programs in TOOLS.items():
         absent = [program for program in programs if not shutil.which(program)]
@@ -148,7 +148,7 @@ def apply_plan(mode, missing, available, env, approved=None):
     if not missing <= add:
         raise ValueError("模拟结果不含全部缺失项，取消安装")
     if approved is not None and not add <= approved:
-        raise ValueError("实际安装范围超过预演结果，请核对管理员环境和软件版本")
+        raise ValueError("实际安装范围超过预演结果，请核对安装环境和软件版本")
     print("待补装", *sorted(add), flush=True)
     if mode == "install":
         command("apt-get", "-y", *args, env=env)
@@ -162,7 +162,7 @@ def main(args):
         raise ValueError("用法为 bash install_on_gb300.sh plan 或 install")
     mode = args[0]
     if mode == "install" and os.geteuid():
-        raise PermissionError("离线补装需要管理员授权")
+        raise PermissionError("离线补装需要已获授权的 root 权限")
     check_platform()
     existing = inventory()
     missing = set(TOOLS) - existing
