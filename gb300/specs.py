@@ -5,7 +5,7 @@ from pathlib import Path
 REPO_ROOT = Path(__file__).resolve().parent.parent
 SPECS_JSON_PATH = REPO_ROOT / "configs" / "gb300_theoretical_specs.json"
 
-# Keep the module numbers used by GB300-Test. Do not reuse retired numbers.
+# Module IDs are shared by the command line, scripts and report directories.
 MODULE_META = {
     "00_env": dict(dir_prefix="00_env_inventory", title="环境清点与固件基线", focus="设备身份、软件及版本"),
     "01_gpu": dict(dir_prefix="01_gpu_compute_hbm", title="GPU 与 HBM", focus="逐卡状态与单次矩阵校验"),
