@@ -1,11 +1,12 @@
 """Session reports for GB300 NVL72 checks, adapted from GB300-Test report_gen."""
+import csv
 import html
 import re
 from collections import Counter, defaultdict
 from pathlib import Path
 
 from . import specs
-from .inventory_doc import (LEVELS, SCOPES, SECTIONS, TRAYS, _asset_tables, _md, _model,
+from .inventory_doc import (LEVELS, SCOPES, SECTIONS, TRAYS, _asset_tables, _csv_cell, _md, _model,
                             _models, _source, _status, _table, build_inventory_dossier)
 
 CORES = {f"cpu/core{i}" for i in range(144)}
@@ -13,7 +14,12 @@ MEMORY = {"memory/node0", "memory/node1"}
 GPUS = {f"GPU{i}" for i in range(4)}
 NVME = re.compile(r"nvme/nvme(?:0|[1-9][0-9]*)n[1-9][0-9]*")
 ICMP = re.compile(r"icmp/(?!coverage$|lo$)[a-zA-Z0-9_][a-zA-Z0-9_.-]{0,14}")
-SKIP_REASONS = {"unsupported": "不支持", "missing_tool": "缺少工具", "permission": "权限不足"}
+SKIP_REASONS = {"unsupported": "不支持", "missing_tool": "缺少工具", "permission": "权限不足",
+                "prerequisite": "前置条件未满足"}
+RETEST_KINDS = {"SKIP": "未执行", "UNKNOWN": "证据不足", "FAIL": "未通过", "WARN": "告警"}
+RETEST_ORDER = (*RETEST_KINDS.values(), "范围说明", "选装")
+RETEST_COLUMNS = ("处理类别", "托盘", "主机", "模块", "检查类别", "部件", "状态", "原因", "建议处理",
+                  "证据文件", "证据键", "原始记录")
 
 
 def _optional(row):
@@ -48,6 +54,123 @@ def skip_summary(rows):
     return f"{items}。{impact}请在第 1 节 SKIP 中按托盘和部件核对原因及原始记录。"
 
 
+def _reason(row):
+    note = row.get("summary") or (row.get("details") or {}).get("skip_note") or ""
+    label = _skip_label(row)
+    if label and label not in note:
+        return f"{label}（{note}）" if note else label
+    return note or "原始记录未注明原因，请核对证据文件"
+
+
+def _scope_only(doc, row):
+    """Do not count read-only scope or unselected trays as failed attempts."""
+    if _status(row) != "SKIP":
+        return False
+    if row["section"] == "host" and row["device"] == "maintenance":
+        return True
+    if row["section"] != "function" or row["device"] != "主动检查":
+        return False
+    if row["tray"] == "RACK":
+        return doc.get("scope") == "management"
+    return doc.get("active") is not True or row["tray"] not in (doc.get("selected_trays") or TRAYS)
+
+
+def _advice(row, kind):
+    if kind == "范围说明":
+        return "本次未安排，后续按获准范围另行检查"
+    if kind == "选装":
+        return "按现场需要核对，不影响总评"
+    if _status(row) == "FAIL":
+        return "先核对异常、原始记录和交付清单，处理后再复核"
+    if _status(row) == "WARN":
+        return "核对设备告警、日志及维修记录"
+    if row["device"].startswith("manual/"):
+        return "核对现场凭证原件，补齐编号"
+    if row["device"] == "transport":
+        return "核对连接、授权和远端进程状态，确认已结束后再安排"
+    if row["device"] in ("stop", "主动检查") or row["device"].startswith("interlocks"):
+        return "现场重新核实安全条件和许可，未确认时保持停测"
+    reason = (row.get("details") or {}).get("skip_reason")
+    if not reason and row["section"] == "function" and row["device"].startswith("icmp/"):
+        return "核对本端和对端的接口、地址与路由，补测时须同时选中两台托盘"
+    return {
+        "missing_tool": "核对离线包和预装项，请管理员按批准版本补齐",
+        "permission": "请管理员核对命令和设备访问权限",
+        "unsupported": "核对驱动、接口和设备支持情况，仍不支持时保留说明",
+        "prerequisite": "先核对相关的清点或功能记录，前置条件满足后再安排",
+    }.get(str(reason), "核对原始证据，条件满足后按托盘和模块补查")
+
+
+def _retest_rows(doc, addresses, coverage):
+    for index, row in enumerate(doc.get("rows", [])):
+        status = _status(row)
+        if status == "PASS":
+            continue
+        kind = "选装" if _optional(row) else "范围说明" if _scope_only(doc, row) else RETEST_KINDS[status]
+        module = specs.row_module(row)
+        if row["section"] == "function" and row["device"] in ("主动检查", "transport", "stop", "host_once"):
+            module = "单次功能"
+        host = addresses.get(row["tray"]) or (row.get("details") or {}).get("host")
+        yield (kind, row["tray"], host, module, SECTIONS.get(row["section"], row["section"]),
+               row["device"], status, _reason(row), _advice(row, kind), *_source(row),
+               f"run_data.json#/rows/{index}")
+    # Coverage gaps have no underlying result row. Keep them separate from
+    # actual attempts and point to the source used for the coverage check.
+    for tray, module, note in coverage:
+        yield ("范围说明", tray, addresses.get(tray), module, "范围", "检查覆盖", "NOT_RUN", note,
+               "核对本次范围和整柜目标，按批准范围另行安排", "run_data.json", "", "run_data.json")
+
+
+def _write_retest(path, doc, addresses, coverage):
+    counts = Counter()
+    with path.open("w", encoding="utf-8-sig", newline="") as f:
+        writer = csv.writer(f)
+        writer.writerow(RETEST_COLUMNS)
+        for record in _retest_rows(doc, addresses, coverage):
+            counts[record[0]] += 1
+            # Keep long device messages in the source record referenced by this line.
+            writer.writerow([v if len(v) < 16000 else v[:15980] + "…详见原始记录"
+                             for v in map(_csv_cell, record)])
+    return counts
+
+
+def _retest_counts(counts):
+    if not counts:
+        return "本次记录中没有缺项、失败或告警。"
+    return "，".join(f"{kind} {counts[kind]} 条" for kind in RETEST_ORDER if counts[kind]) + "。"
+
+
+def retest_summary(folder):
+    """Print a bounded grouping of the fresh checklist, never raw command output."""
+    counts, groups = Counter(), defaultdict(lambda: defaultdict(set))
+    with (Path(folder) / output_names(folder)[5]).open(encoding="utf-8-sig", newline="") as f:
+        for entry in csv.DictReader(f):
+            kind = entry["处理类别"]
+            counts[kind] += 1
+            note = entry["原因"]
+            if entry["检查类别"] == "范围":
+                note = note.removeprefix(entry["托盘"] + " ")
+                key = ("", note)
+            else:
+                key = (f'{entry["模块"]}　{entry["检查类别"]}/{entry["部件"]}　', note)
+            groups[kind][key].add(entry["托盘"])
+    lines = ["补测与复核　" + _retest_counts(counts)]
+    for kind in RETEST_ORDER:
+        entries = groups[kind]
+        # Show the direct cause (such as a missing command on one tray)
+        # before the dependent rack totals and coverage rows.
+        ordered = sorted(entries.items(), key=lambda pair: ("RACK" in pair[1],
+                         "/transport" not in pair[0][0] and "/stop" not in pair[0][0]))
+        for (label, note), trays in ordered[:6]:
+            name = "T01–T18" if trays == set(TRAYS) else "、".join(sorted(trays))
+            line = f"  {kind}　{name}　{label}{note}"
+            line = "".join(c for c in line if c.isprintable() or c == "　")
+            lines.append(line if len(line) <= 180 else line[:180] + "…详见补测清单")
+        if len(entries) > 6:
+            lines.append(f"  {kind} 另有 {len(entries) - 6} 组，逐项原因见补测清单。")
+    return "\n".join(lines)
+
+
 def _function_devices(rows):
     items = {r["device"]: _status(r) for r in rows if r["section"] == "function"}
     disks = {name for name in items if NVME.fullmatch(name)}
@@ -55,41 +178,61 @@ def _function_devices(rows):
     return items, disks, ports
 
 
-def _conclusion(doc, hosts, grouped, counts):
-    gaps = []
-    modules = set(doc.get("modules", specs.MODULE_META))
-    if modules != set(specs.MODULE_META):
-        gaps.append("本次只检查所选模块，未覆盖整柜所有项目。")
+def _coverage(doc, hosts, grouped, modules):
+    selected = set(doc.get("modules", specs.MODULE_META))
+    if selected != set(specs.MODULE_META):
+        omitted = "、".join(key for key in specs.MODULE_META if key not in selected)
+        yield "RACK", omitted, f"本次只检查所选模块，未选择 {omitted}。"
     if doc.get("scope") != "rack":
-        gaps.append({"management": "本次仅读取机柜管理信息，未登录计算托盘。",
-                     "local": "本次只清点本机。表中的 T01 指本机，实际槽位请按序列号核对。"}
-                    .get(doc.get("scope"), "本次范围未覆盖整柜。"))
+        note = {"management": "本次仅读取机柜管理信息，未登录计算托盘。",
+                "local": "本次只清点本机。表中的 T01 指本机，实际槽位请按序列号核对。"}
+        yield "RACK", "主机清点", note.get(doc.get("scope"), "本次范围未覆盖整柜。")
     else:
         if len(hosts) != 18 or not all(hosts) or len({h.lower() for h in hosts}) != 18:
-            gaps.append("主机清单应含 18 个不同的托盘地址。")
+            yield "RACK", "主机清点", "主机清单应含 18 个不同的托盘地址。"
         missing = [t for t in TRAYS if not any(r.get("section") != "function" for r in grouped.get(t, ()))]
         if missing:
-            gaps.append("缺少托盘采集记录 " + "、".join(missing) + "。")
+            yield "RACK", "主机清点", "缺少托盘采集记录 " + "、".join(missing) + "。"
         if not grouped.get("RACK"):
-            gaps.append("缺少机柜级检查。")
+            yield "RACK", "整柜", "缺少机柜级检查。"
     if doc.get("active") is not True:
-        gaps.append("本次未启用单次功能验证，无法确认各部件能否完成实际操作。")
-    elif doc.get("scope") == "rack" and modules == set(specs.MODULE_META):
-        for tray in TRAYS:
+        yield "RACK", "单次功能", "本次未启用单次功能验证，无法确认各部件能否完成实际操作。"
+    elif doc.get("scope") == "rack":
+        targets = doc.get("selected_trays") or TRAYS
+        if set(targets) != set(TRAYS):
+            yield "RACK", "单次功能", "本次只对指定托盘安排单次功能验证，未覆盖整柜。"
+        for tray in targets:
             items, disks, ports = _function_devices(grouped.get(tray, ()))
-            missing = sorted((MEMORY | GPUS | {"NCCL"}) - items.keys())
-            cores = CORES - items.keys()
-            if len(cores) > 8:
-                missing.append(f"逐核 {144-len(cores)}/144")
-            else:
-                missing.extend(sorted(cores))
-            if len(disks) != 3:
+            expected = set()
+            if "06_memory" in selected:
+                expected.update(MEMORY)
+            if "01_gpu" in selected:
+                expected.update(GPUS)
+            if "02_comm_nvlink" in selected:
+                expected.add("NCCL")
+            missing = sorted(expected - items.keys())
+            if "05_cpu" in selected:
+                cores = CORES - items.keys()
+                if len(cores) > 8:
+                    missing.append(f"逐核 {144-len(cores)}/144")
+                else:
+                    missing.extend(sorted(cores))
+            if "07_storage" in selected and len(disks) != 3:
                 missing.append(f"NVMe {len(disks)}/3")
-            if len(ports) != 6:
+            if "08_network" in selected and len(ports) != 6:
                 missing.append(f"ICMP {len(ports)}/6")
             if missing:
-                gaps.append(f"{tray} 功能覆盖不完整 " + "、".join(missing) + "。")
-    required_skips = counts["SKIP"] - sum(_optional(r) for r in doc.get("rows", []))
+                yield tray, "单次功能", f"{tray} 功能覆盖不完整 " + "、".join(missing) + "。"
+    missing = [m[0] for m in modules if m[0] in selected and m[2] == "NOT_RUN"]
+    if missing:
+        keys = "、".join(missing)
+        yield "RACK", keys, keys + " 没有必测项记录，列为 NOT_RUN。"
+
+
+def _conclusion(doc, counts, coverage):
+    gaps = [note for _, _, note in coverage]
+    required_skips = sum(_status(r) == "SKIP" and not (_optional(r) or _scope_only(doc, r))
+                         for r in doc.get("rows", []))
     if counts["UNKNOWN"] or required_skips:
         gaps.append(f"证据不足 {counts['UNKNOWN']} 条，必要检查跳过 {required_skips} 条。原因见第 1 节。")
     if counts["FAIL"]:
@@ -147,10 +290,7 @@ def _issues(lines, rows):
         # Identical findings on multiple trays share one line. Keep log keys distinct.
         ref = "run_data.json" if not keys else ("raw/RACK.json" if source == "raw/RACK.json" else "raw/Txx.json")
         label = SECTIONS.get(r["section"], r["section"]) + ("（选装）" if _optional(r) else "")
-        note = r.get("summary") or ""
-        reason = _skip_label(r)
-        if reason and reason not in note:
-            note = f"{reason}（{note}）" if note else reason
+        note = _reason(r)
         findings[level, label, r["device"], note, ref, keys].append(r["tray"])
     if not findings:
         lines.extend(["本次记录中没有异常或跳过项。请再核对上方总评和第 2 节的模块完成情况。", ""])
@@ -181,7 +321,8 @@ def output_names(folder):
     """Stable session filenames shared with the evidence packer."""
     tag = Path(folder).name.removeprefix("session_")
     return [f"GB300_NVL72_{title}_{tag}.{ext}"
-            for title, exts in (("验收总结报告", ("md", "txt")), ("软硬件配置与版本清册", ("md", "json", "csv")))
+            for title, exts in (("验收总结报告", ("md", "txt")), ("软硬件配置与版本清册", ("md", "json", "csv")),
+                                ("补测清单", ("csv",)))
             for ext in exts]
 
 
@@ -250,26 +391,31 @@ def write_report(path, doc):
         raise ValueError("禁止通过符号链接生成报告")
     tag = path.name.removeprefix("session_")
     modules = list(_module_overview(doc, tag))
-    verdict, gaps = _conclusion(doc, hosts, grouped, counts)
-    missing = [m[0] for m in modules if m[2] == "NOT_RUN"]
-    if missing:
-        gaps.append("、".join(missing) + " 没有必测项记录，列为 NOT_RUN。")
-        if verdict != "FAIL":
-            verdict = "INCOMPLETE"
-    executed = len(modules) - len(missing)
+    coverage = list(_coverage(doc, hosts, grouped, modules))
+    verdict, gaps = _conclusion(doc, counts, coverage)
+    checklist = _write_retest(path / names[5], doc, addresses, coverage)
+    executed = sum(m[2] != "NOT_RUN" for m in modules)
     lines = [f"# NVIDIA GB300 NVL72 {SCOPES.get(scope, '未知')}自动总结报告", "",
              f"整柜自动总评　**{verdict}**　{reason[verdict]}", "",
              f"- **测试编号**　{_md(tag)}　｜　**机柜编号**　{_md(doc.get('rack_id'))}",
              f"- **开始时间**　{_md(doc.get('started'))}　｜　**会话目录**　{_md(path.name)}",
              f"- **模块记录**　{executed}/{len(modules)} 个模块有必测项记录，逐项结果见第 2 节。",
              f"- **型号、序列号和版本**　[{names[2]}]({names[2]})",
+             f"- **补测清单**　[{names[5]}]({names[5]})　{_retest_counts(checklist)}",
              "", "本报告只说明本次取得的配置、状态和已验证的功能。不能据此判断性能或持续运行能力。", ""]
     if doc.get("selected_trays"):
         lines += ["**本次单次功能范围**　" + "、".join(_md(t) for t in doc["selected_trays"])
                   + "。整柜数量仍按 18 台核对。", ""]
+    if checklist:
+        lines += ["打开补测清单，按“处理类别”筛选。先查“未执行”和“证据不足”的托盘、模块和原因。"
+                  "“未通过”和“告警”须单独复核。“范围说明”列出本次未覆盖的部分，选装项不影响总评。"
+                  "同一缺项可能同时有原始记录和覆盖说明。", ""]
+        if scope == "rack" and doc.get("active") is True:
+            lines += ["补测单次功能时，先重新确认许可和安全条件。按“模块”开头的两位编号和“托盘”选择范围。"
+                      "网口检查还要选择配对托盘。脚本不会自动补测。", ""]
     skipped = skip_summary(rows)
     if skipped:
-        lines += ["**跳过原因**　" + skipped, ""]
+        lines += ["**已分类的跳过原因**　" + skipped, ""]
     if gaps:
         lines += ["**本次未确认的项目**", ""]
         lines.extend("- " + _md(gap) for gap in gaps)
@@ -325,7 +471,7 @@ def write_report(path, doc):
               "3. 没有证据键时，按托盘和部件查会话目录的 [run_data.json](run_data.json)。"
               "CSV 中的 `$ref` 指向这个文件里的完整字段，`rows/0` 表示第 1 条记录。",
               "", "**交付前**　核对机柜编号和测试编号，保留缺项及复核意见。报告和原始记录含主机地址与资产信息，请按现场权限保管。", ""]
-    build_inventory_dossier(path, doc, names[2:], addresses)
+    build_inventory_dossier(path, doc, names[2:5], addresses)
     (path / names[0]).write_text("\n".join(lines), encoding="utf-8")
     (path / names[1]).write_text(_to_text(lines), encoding="utf-8")
     return verdict
