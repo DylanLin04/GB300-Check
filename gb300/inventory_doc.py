@@ -208,7 +208,7 @@ def _dossier(session_id, doc, addresses):
 
 
 def build_inventory_dossier(folder, doc, names, addresses):
-    """Produce the original tray, GPU, NIC and disk tables without re-querying the rack."""
+    """Build tray, GPU, NIC and disk tables without re-querying the rack."""
     folder = Path(folder)
     data = _dossier(folder.name.removeprefix("session_"), doc, addresses)
     rows = doc.get("rows") or []
