@@ -1,7 +1,6 @@
-"""Single-snapshot NVMe / CX-8 / BlueField-3 checks adapted from GB300-Test.
+"""Single-snapshot NVMe, CX-8 and BlueField-3 checks.
 
-The controller identity, PCIe Gen5 x4 check, SMART fields and port requirements
-come from gb300/{disks,extras,checks}.py. A counter is cumulative, never a delta.
+Counters are cumulative. A single reading cannot establish a change.
 """
 import json
 import re
