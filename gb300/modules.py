@@ -1,5 +1,6 @@
 """每托盘一次轻量功能检查。只修改当前进程的 CPU 亲和性，并在返回前恢复。"""
 import ctypes
+import errno
 import ipaddress
 import json
 import mmap
@@ -10,9 +11,33 @@ import subprocess
 import sys
 import time
 
+SKIP_REASONS = ("permission", "unsupported", "missing_tool")
 
-def _row(item, status, detail):
-    return {"item": item, "status": status, "detail": detail}
+
+def _can_continue(row):
+    return row["status"] == "PASS" or (row["status"] == "SKIP" and row.get("skip_reason") in SKIP_REASONS)
+
+
+def _row(item, status, detail, skip_reason=None):
+    row = {"item": item, "status": status, "detail": detail}
+    if skip_reason:
+        row["skip_reason"] = skip_reason
+    return row
+
+
+def _affinity_skip(modules, reason, skip_reason):
+    return [_row(item, "SKIP", reason, skip_reason)
+            for module, item in (("05_cpu", "cpu/coverage"), ("06_memory", "memory/coverage"))
+            if module in modules]
+
+
+def _planned_skip(item, record):
+    if "skip_reason" not in record and "skip_note" not in record:
+        return None
+    reason, note = record.get("skip_reason"), record.get("skip_note")
+    if reason not in SKIP_REASONS or not isinstance(note, str) or not note.strip():
+        return _row(item, "INCOMPLETE", "设备清点中的跳过原因无效")
+    return _row(item, "SKIP", note, reason)
 
 
 def _one_page(node):
@@ -36,8 +61,19 @@ def _cores_and_memory(deadline, modules):
     if not (cpu_test or memory_test):
         return []
     results, siblings, nodes = [], set(), set()
-    original = os.sched_getaffinity(0)
-    current = ctypes.CDLL(None).sched_getcpu
+    try:
+        original = os.sched_getaffinity(0)
+        bind = os.sched_setaffinity
+        current = ctypes.CDLL(None).sched_getcpu
+    except (AttributeError, NotImplementedError):
+        return _affinity_skip(modules, "当前系统不支持 CPU 亲和性检查", "unsupported")
+    except PermissionError:
+        return _affinity_skip(modules, "权限不足，无法查询 CPU 亲和性", "permission")
+    except OSError as exc:
+        if exc.errno not in (errno.ENOSYS, errno.EOPNOTSUPP):
+            raise
+        return _affinity_skip(modules, "当前系统不支持查询 CPU 亲和性", "unsupported")
+    changed = False
     try:
         for cpu in sorted(original)[:144]:
             if time.monotonic() >= deadline:
@@ -59,7 +95,15 @@ def _cores_and_memory(deadline, modules):
                     if not group or group in siblings:
                         return results + [_row(item, "INCOMPLETE", "物理核身份不明或重复")]
                     siblings.add(group)
-                os.sched_setaffinity(0, {cpu})
+                try:
+                    bind(0, {cpu})
+                except PermissionError:
+                    return results + _affinity_skip(modules, "权限不足，无法设置当前进程的 CPU 亲和性", "permission")
+                except OSError as exc:
+                    if exc.errno not in (errno.ENOSYS, errno.EOPNOTSUPP):
+                        raise
+                    return results + _affinity_skip(modules, "当前系统不支持设置 CPU 亲和性", "unsupported")
+                changed = True
                 if current() != cpu:
                     return results + [_row(item, "INCOMPLETE", "无法确认绑核")]
                 if cpu_test:
@@ -70,7 +114,16 @@ def _cores_and_memory(deadline, modules):
                 if targets and targets[0] not in nodes:
                     node = targets[0]
                     item = f"memory/node{node}"
-                    state, detail = _one_page(node)
+                    try:
+                        state, detail = _one_page(node)
+                    except (PermissionError, FileNotFoundError) as exc:
+                        if exc.filename != "/proc/self/numa_maps":
+                            raise
+                        denied = isinstance(exc, PermissionError)
+                        results.append(_row(item, "SKIP", "权限不足，无法读取 NUMA 页归属" if denied else
+                                            "当前系统不支持查询 NUMA 页归属", "permission" if denied else "unsupported"))
+                        nodes.add(node)
+                        continue
                     results.append(_row(item, state, detail))
                     if state != "PASS":
                         return results
@@ -78,7 +131,8 @@ def _cores_and_memory(deadline, modules):
             except (OSError, ValueError, BufferError) as exc:
                 return results + [_row(item, "INCOMPLETE", f"无法核实本地结果 {type(exc).__name__}")]
     finally:
-        os.sched_setaffinity(0, original)
+        if changed:
+            bind(0, original)
     if cpu_test and len(siblings) != 144:
         results.append(_row("cpu/coverage", "INCOMPLETE", f"可见物理核 {len(siblings)}/144"))
     if memory_test and nodes != {0, 1}:
@@ -88,24 +142,29 @@ def _cores_and_memory(deadline, modules):
 
 # No disk bytes reach stdout, stderr or the controller. One aligned direct read.
 _READ_ONCE = r"""
-import mmap, os, stat, sys
+import errno, mmap, os, stat, sys
 path = sys.argv[1]
+checking_identity = False
 try:
     fd = os.open(path, os.O_RDONLY | os.O_CLOEXEC | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_DIRECT)
+    checking_identity = True
     info = os.fstat(fd)
     if not stat.S_ISBLK(info.st_mode):
         sys.exit(3)
     with open('/sys/class/block/' + os.path.basename(path) + '/dev') as dev:
         if dev.read().strip() != f'{os.major(info.st_rdev)}:{os.minor(info.st_rdev)}':
             sys.exit(3)
+    checking_identity = False
     with mmap.mmap(-1, 4096) as buf:
         count = os.preadv(fd, [buf], 0)
     os.close(fd)
     sys.exit(0 if count == 4096 else 4)
 except PermissionError:
-    sys.exit(5)
+    sys.exit(3 if checking_identity else 5)
 except OSError as exc:
-    sys.exit(4 if exc.errno == 5 else 3)
+    if not checking_identity and exc.errno in (errno.ENOSYS, errno.EOPNOTSUPP):
+        sys.exit(6)
+    sys.exit(4 if exc.errno == errno.EIO else 3)
 """
 
 
@@ -115,7 +174,8 @@ def _bounded(argv, deadline, capture=False):
         raise subprocess.TimeoutExpired(argv, 0)
     return subprocess.run(argv, stdin=subprocess.DEVNULL,
                           stdout=subprocess.PIPE if capture else subprocess.DEVNULL,
-                          stderr=subprocess.DEVNULL, timeout=min(remaining, 2))
+                          stderr=subprocess.PIPE if capture else subprocess.DEVNULL,
+                          env=dict(os.environ, LC_ALL="C"), timeout=min(remaining, 2))
 
 
 def _read_disk(device, deadline):
@@ -126,11 +186,35 @@ def _read_disk(device, deadline):
     return {0: ("PASS", "只读 4096 B 成功，未保存内容"),
             3: ("INCOMPLETE", "无法确认块设备或执行直接读取"),
             4: ("FAIL", "读取失败或长度不足"),
-            5: ("SKIP", "缺少只读权限")}.get(rc, ("ERROR", f"读取进程退出码 {rc}"))
+            5: ("SKIP", "权限不足，无法只读访问该盘", "permission"),
+            6: ("SKIP", "当前环境不支持该盘的直接读取", "unsupported")}.get(rc, ("ERROR", f"读取进程退出码 {rc}"))
+
+
+class _MissingTool(Exception):
+    def __init__(self, detail, reason):
+        super().__init__(detail)
+        self.reason = reason
+
+
+def _network_command(argv, deadline):
+    try:
+        result = _bounded(argv, deadline, capture=True)
+    except FileNotFoundError as exc:
+        raise _MissingTool(f"未安装 {argv[0]}，不支持单次 ICMP 检查", "missing_tool") from exc
+    except PermissionError as exc:
+        raise _MissingTool(f"权限不足，无法执行 {argv[0]}", "permission") from exc
+    # ping 可执行但没有创建套接字的权限。路由错误、无应答等仍须停止。
+    if argv[0] == "ping" and result.returncode == 2 and any(
+            token in result.stderr for token in (b"socket: Operation not permitted", b"socket: Permission denied")):
+        raise _MissingTool("权限不足，ping 无法创建套接字", "permission")
+    if argv[0] == "ip" and result.returncode == 1 and result.stderr.strip() in (
+            b"Cannot open netlink socket: Operation not permitted", b"Cannot open netlink socket: Permission denied"):
+        raise _MissingTool("权限不足，ip 无法访问网络接口信息", "permission")
+    return result
 
 
 def _ip_json(args, deadline):
-    result = _bounded(["ip", "-j", *args], deadline, capture=True)
+    result = _network_command(["ip", "-j", *args], deadline)
     if result.returncode:
         raise ValueError("ip")
     return json.loads(result.stdout)
@@ -151,8 +235,8 @@ def _ping(interface, peer, deadline):
     if (len(route) != 1 or route[0].get("dev") != interface
             or route[0].get("type", "unicast") != "unicast"):
         return "INCOMPLETE", "路由未指向目标接口或非单播"
-    proc = _bounded(["ping", "-n", "-I", interface, "-I", str(src), "-c", "1",
-                     "-W", "1", "-w", "1", str(dst)], deadline)
+    proc = _network_command(["ping", "-n", "-I", interface, "-I", str(src), "-c", "1",
+                             "-W", "1", "-w", "1", str(dst)], deadline)
     if proc.returncode == 0:
         return "PASS", "单次 ICMP 应答，仅证明 IP 可达"
     return ("FAIL", "单次 ICMP 无应答") if proc.returncode == 1 else ("ERROR", "ping 执行异常")
@@ -170,38 +254,59 @@ def run(facts, peers, modules):
         except (OSError, AttributeError) as exc:
             key = "cpu/coverage" if "05_cpu" in modules else "memory/coverage"
             return [_row(key, "INCOMPLETE", type(exc).__name__)]
-        if not results or any(row["status"] != "PASS" for row in results):
+        if not results or not all(map(_can_continue, results)):
             return results
 
+    missing_tool = None
+
     def check(item, func, *args):
+        nonlocal missing_tool
         try:
-            state, detail = func(*args, deadline)
+            row = _row(item, *func(*args, deadline))
+        except _MissingTool as exc:
+            missing_tool = (str(exc), exc.reason)
+            row = _row(item, "SKIP", *missing_tool)
         except subprocess.TimeoutExpired:
-            state, detail = "INCOMPLETE", "超出本项或托盘时限，未重试"
+            row = _row(item, "INCOMPLETE", "超出本项或托盘时限，未重试")
         except (KeyError, TypeError, ValueError, OSError) as exc:
-            state, detail = "INCOMPLETE", f"缺少工具、权限或配置不匹配 {type(exc).__name__}"
-        results.append(_row(item, state, detail))
-        # Missing access or a rejected target must also prevent later actions.
-        return state == "PASS"
+            row = _row(item, "INCOMPLETE", f"无法核实设备或配置 {type(exc).__name__}")
+        results.append(row)
+        return _can_continue(row)
 
     if "07_storage" in modules:
-        disks = [str(d.get("device") or "").removeprefix("/dev/") for d in facts.get("disks") or []]
+        records = facts.get("disks") or []
+        disks = [str(d.get("device") or "").removeprefix("/dev/") for d in records]
         if (len(disks) != 3 or len(set(disks)) != 3 or
                 not all(re.fullmatch(r"nvme[0-9]+n[0-9]+", name) for name in disks)):
             return results + [_row("nvme/coverage", "INCOMPLETE", "未确认 3 块不同的 NVMe 盘")]
-        for name in sorted(disks):
-            if not check("nvme/" + name, _read_disk, name):
+        for name, record in sorted(zip(disks, records)):
+            skipped = _planned_skip("nvme/" + name, record)
+            if skipped:
+                results.append(skipped)
+                if skipped["status"] != "SKIP":
+                    return results
+            elif not check("nvme/" + name, _read_disk, name):
                 return results
 
     if "08_network" in modules:
-        ports = [p.get("interface") for p in facts.get("ports") or []]
-        if (len(ports) != 6 or len(set(ports)) != 6 or set(peers or {}) - set(ports)
+        records = facts.get("ports") or []
+        ports = [p.get("interface") for p in records]
+        if (len(ports) != 6 or len(set(ports)) != 6 or (peers and set(peers) != set(ports))
                 or not all(n and n != "lo" and re.fullmatch(r"[a-zA-Z0-9_][a-zA-Z0-9_.-]{0,14}", n)
                            for n in ports)):
             return results + [_row("icmp/coverage", "INCOMPLETE", "未确认 6 个不同的网口或对端映射异常")]
-        for name in sorted(ports):
-            if not peers or name not in peers:
+        if peers and any(peers[name].get("role") != record.get("role") for name, record in zip(ports, records)):
+            return results + [_row("icmp/coverage", "FAIL", "网口的 CX-8 或 BF3 角色与配置不符")]
+        for name, record in sorted(zip(ports, records)):
+            skipped = _planned_skip("icmp/" + name, record)
+            if skipped:
+                results.append(skipped)
+                if skipped["status"] != "SKIP":
+                    return results
+            elif not peers or name not in peers:
                 results.append(_row("icmp/" + name, "SKIP", "未配置此接口对端"))
+            elif missing_tool:
+                results.append(_row("icmp/" + name, "SKIP", *missing_tool))
             elif not check("icmp/" + name, _ping, name, peers[name]):
                 return results
     return results
