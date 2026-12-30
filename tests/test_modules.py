@@ -1,0 +1,116 @@
+"""Offline module dispatch checks using synthetic tray facts."""
+import unittest
+from contextlib import ExitStack
+from types import SimpleNamespace
+from unittest.mock import Mock, patch
+
+from gb300 import modules, power
+from gb300.worker import Context
+
+
+class SelectedModules(unittest.TestCase):
+    def setUp(self):
+        stack = ExitStack()
+        self.addCleanup(stack.close)
+        stack.enter_context(patch("subprocess.Popen", side_effect=AssertionError("禁止访问真实设备")))
+        self.boot = stack.enter_context(patch.object(Context, "read", return_value="boot-01"))
+        self.guard = stack.enter_context(patch.object(power, "guard", return_value=""))
+        self.tiny = stack.enter_context(patch.object(power, "tiny_once", return_value=("PASS", "ok", {})))
+        self.host = Mock(return_value=[dict(item="cpu/core0", status="PASS", detail="ok")])
+        self.plan = dict(authorized=True, uuids=[f"GPU-{i}" for i in range(4)], boot="boot-01", facts={}, peers={})
+
+    def run_plan(self, **changes):
+        ctx = Context("T01", "tray01", ["tray01"])
+        return power.run(ctx, SimpleNamespace(run=self.host), "", dict(self.plan, **changes))["rows"]
+
+    def test_plan_requires_explicit_unique_active_modules(self):
+        for fields in ({}, {"modules": None}, {"modules": []}, {"modules": ["00_env", "03_power"]},
+                       {"modules": "01_gpu"}, {"modules": ["01_gpu", "01_gpu"]},
+                       {"modules": ["01_gpu", "04"]}, {"modules": ["anything"]},
+                       {"modules": ["01_gpu"], "authorized": False}):
+            with self.subTest(fields=fields):
+                self.assertEqual(self.run_plan(**fields)[0]["device"], "stop")
+        for action in (self.boot, self.guard, self.tiny, self.host):
+            action.assert_not_called()
+
+    def test_only_matrix(self):
+        rows = self.run_plan(modules=["00_env", "01_gpu"])
+        self.assertEqual([row["device"] for row in rows], [f"GPU{i}" for i in range(4)])
+        self.assertEqual([c.args[2:4] for c in self.tiny.call_args_list],
+                         [("matrix", [uid]) for uid in self.plan["uuids"]])
+        self.host.assert_not_called()
+
+    def test_only_collective(self):
+        rows = self.run_plan(modules=["02_comm_nvlink", "03_power"])
+        self.assertEqual([r["device"] for r in rows], ["NCCL"])
+        self.tiny.assert_called_once()
+        self.assertEqual(self.tiny.call_args.args[2:4], ("nccl", self.plan["uuids"]))
+        self.host.assert_not_called()
+
+    def test_host_only_skips_gpu_actions(self):
+        self.run_plan(modules=["00_env", "05_cpu"])
+        self.host.assert_called_once_with({}, {}, ["00_env", "05_cpu"])
+        self.tiny.assert_not_called()
+
+    def test_host_failure_no_later_actions(self):
+        self.host.return_value = [dict(item="memory/node0", status="FAIL", detail="mismatch")]
+        rows = self.run_plan(modules=["01_gpu", "02_comm_nvlink", "06_memory"])
+        self.assertEqual(rows[-1]["device"], "stop")
+        self.tiny.assert_not_called()
+
+    def test_missing_disk_permissions_stop_later_actions(self):
+        self.host.return_value = [dict(item="nvme/nvme0n1", status="SKIP", detail="permission")]
+        rows = self.run_plan(modules=["07_storage", "01_gpu"])
+        self.assertEqual(rows[-1]["device"], "stop")
+        self.tiny.assert_not_called()
+
+    def test_guard_and_timeout_stop_without_retries(self):
+        self.guard.return_value = "busy"
+        self.run_plan(modules=["01_gpu", "05_cpu"])
+        self.guard.return_value = ""
+        with patch.object(power.time, "monotonic", side_effect=[0, 1, 30, 31, 32, 33]):
+            rows = self.run_plan(modules=["01_gpu"])
+        self.assertEqual(rows[-1]["device"], "stop")
+        self.tiny.assert_not_called()
+        self.host.assert_not_called()
+
+
+class HostModules(unittest.TestCase):
+    def test_disk_and_port_selection(self):
+        facts = dict(disks=[dict(device=f"nvme{i}n1") for i in range(3)],
+                     ports=[dict(interface=f"p{i}") for i in range(6)])
+        peers = {p["interface"]: {} for p in facts["ports"]}
+        for wanted, disks, ports in ((["07_storage"], 3, 0), (["08_network"], 0, 6), (["03_power"], 0, 0)):
+            with self.subTest(wanted=wanted), patch.object(modules, "_cores_and_memory") as core, \
+                    patch.object(modules, "_read_disk", return_value=("PASS", "ok")) as read, \
+                    patch.object(modules, "_ping", return_value=("PASS", "ok")) as ping:
+                rows = modules.run(facts, peers, wanted)
+                self.assertEqual(read.call_count, disks)
+                self.assertEqual(ping.call_count, ports)
+                self.assertEqual(len(rows), disks + ports)
+                core.assert_not_called()
+
+    def test_node_only_and_core_only(self):
+        for wanted, binds, pages in (("06_memory", 2, 2), ("05_cpu", 144, 0)):
+            with self.subTest(wanted=wanted), ExitStack() as stack:
+                cpus = set(range(144))
+                stack.enter_context(patch.object(modules.os, "sched_getaffinity", create=True, return_value=cpus))
+                bind = stack.enter_context(patch.object(modules.os, "sched_setaffinity", create=True))
+                lib = stack.enter_context(patch.object(modules.ctypes, "CDLL"))
+                lib.return_value.sched_getcpu.side_effect = lambda: next(iter(bind.call_args.args[1]))
+                page = stack.enter_context(patch.object(modules, "_one_page", return_value=("PASS", "ok")))
+                path = stack.enter_context(patch.object(modules, "Path"))
+                path.return_value.glob.side_effect = [
+                    [SimpleNamespace(name=f"node{i // 72}")] for i in range(144)]
+                path.return_value.__truediv__.return_value.read_text.side_effect = [str(i) for i in range(144)]
+                rows = modules.run({}, {}, [wanted])
+                self.assertEqual(len(rows), binds)
+                self.assertTrue(all(r["status"] == "PASS" for r in rows))
+                self.assertEqual(bind.call_count, binds + 1)
+                bind.assert_called_with(0, cpus)
+                self.assertEqual(page.call_count, pages)
+                if pages:
+                    self.assertEqual([c.args[0] for c in page.call_args_list], [0, 1])
+                    path.return_value.__truediv__.assert_not_called()
+                else:
+                    path.return_value.glob.assert_not_called()
