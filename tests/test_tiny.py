@@ -53,13 +53,15 @@ class TestTiny(unittest.TestCase):
                      ["matrix", "GPU-00000000-0000-0000-0000-000000000000"]):
             self.invoke(args, 77)
         with patch.dict(os.environ, {"CUDA_VISIBLE_DEVICES": "0"}):
-            self.invoke(["matrix", IDS[0]], 77)
+            self.assertNotIn("skip_reason", self.invoke(["matrix", IDS[0]], 77))
         del os.environ["GB300_ONCE_AUTHORIZED"]
         self.invoke(["matrix", IDS[0]], 77)
         self.load.assert_not_called()
 
     def test_uuid_mismatch_or_library_missing(self):
         self.assertNotIn("skip_reason", self.invoke(["matrix", IDS[1]], 77))
+        self.cuda.cuDeviceGetCount.side_effect = lambda out: write(out, 2)
+        self.assertNotIn("skip_reason", self.invoke(["matrix", IDS[0]], 77))
         self.cuda.cuDevicePrimaryCtxRetain.assert_not_called()
         self.load.side_effect = tiny.Unavailable("libcuda")
         self.assertNotIn("skip_reason", self.invoke(["matrix", IDS[1]], 77))
@@ -67,7 +69,11 @@ class TestTiny(unittest.TestCase):
     def test_missing_and_damaged_libraries_are_distinct(self):
         self.load.side_effect = self.real_load
         for error, reason in ((FileNotFoundError(), "missing_tool"), (PermissionError(), "permission"),
-                              (OSError("invalid ELF header"), None)):
+                              (OSError("invalid ELF header"), "unsupported"),
+                              (OSError("undefined symbol"), "unsupported"), (OSError("I/O error"), None),
+                              (OSError("libc.so.6: version `GLIBC_2.39' not found (required by libcuda.so.1)"), "unsupported"),
+                              (OSError("version 'GLIBC_2.39' not found"), None),
+                              (OSError("version 'GLIBC_2.39' not found (required by libcuda.so.1) I/O error"), None)):
             with self.subTest(error=error), patch.object(tiny.c, "CDLL", side_effect=error):
                 result = self.invoke(["matrix", IDS[0]], 77)
                 self.assertEqual(result.get("skip_reason"), reason)
@@ -89,6 +95,7 @@ class TestTiny(unittest.TestCase):
 
     def test_only_known_unsupported_driver_codes_are_skippable(self):
         for function, rc, scope in (("cuInit", 800, "cuda"), ("cuInit", 100, None),
+                                    ("cuInit", 803, "cuda"), ("cuInit", 35, "cuda"),
                                     ("cuModuleLoadData", 222, "matrix"), ("cuCtxSynchronize", 801, None)):
             with self.subTest(function=function, rc=rc), self.assertRaises(tiny.Unavailable) as error:
                 tiny._check(rc, Mock(__name__=function), ())
@@ -113,7 +120,9 @@ class TestTiny(unittest.TestCase):
 
     def test_collective(self):
         self.cuda.cuMemcpyDtoH_v2.side_effect = lambda out, ptr, size: write(out, 10)
-        self.invoke(["nccl", *IDS], 0)
+        with patch.dict(os.environ, {"NCCL_DEBUG_FILE": "/dev/stdout"}):
+            self.invoke(["nccl", *IDS], 0)
+            self.assertEqual(os.environ["NCCL_DEBUG_FILE"], "/dev/stderr")
         self.assertEqual(self.nccl.ncclAllReduce.call_count, 4)
         self.nccl.ncclGroupStart.assert_called_once()
         self.nccl.ncclGroupEnd.assert_called_once()
