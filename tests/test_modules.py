@@ -183,6 +183,32 @@ class SelectedModules(unittest.TestCase):
 
 
 class ChildResponse(unittest.TestCase):
+    def test_guard_uses_case_insensitive_unique_gpu_identifiers(self):
+        ids = [f"GPU-012abcde-0000-0000-0000-{i:012d}" for i in range(4)]
+        ctx = Context("T01", "tray01", ["tray01"])
+        query = "\n".join(f"{i}, {uid.upper()}, 47, 0" for i, uid in enumerate(ids))
+        cards = "".join(f"<gpu><uuid>{uid.upper()}</uuid><temperature><memory_temp>50 C</memory_temp>"
+                        "</temperature></gpu>" for uid in ids)
+        with patch.object(ctx, "cmd", side_effect=[(0, query), (0, ""), (0, f"<log>{cards}</log>")]):
+            self.assertEqual(power.guard(ctx, ids, "gate"), "")
+        with patch.object(ctx, "cmd", return_value=(0, query)) as cmd:
+            self.assertTrue(power.guard(ctx, [*ids[:3], ids[0].upper()], "gate"))
+            cmd.assert_called_once()
+
+    def test_success_requires_integer_counts_and_sums(self):
+        good = dict(shape=[64, 64], checked=4096, mismatches=0)
+        for mode, valid, invalid in (
+                ("matrix", good, dict(good, checked=4096.0)), ("matrix", good, dict(good, mismatches=False)),
+                ("matrix", good, dict(good, shape=[64.0, 64])), ("nccl", [10] * 4, [10.0] * 4)):
+            ids = ["GPU-0"] if mode == "matrix" else [f"GPU-{i}" for i in range(4)]
+            for field, status in (("expected", "UNKNOWN"), ("observed", "FAIL")):
+                body = dict(mode=mode, uuids=ids, expected=valid, observed=valid, status="PASS")
+                body[field] = invalid
+                with self.subTest(body=body), patch.object(power.subprocess, "run", return_value=Mock(
+                        returncode=0, stdout=json.dumps(body).encode(), stderr=b"")):
+                    ctx = Context("T01", "tray01", ["tray01"])
+                    self.assertEqual(power.tiny_once(ctx, "", mode, ids, "once")[0], status)
+
     def test_matrix_summary_must_cover_all_elements(self):
         ids = ["GPU-0"]
         good = dict(shape=[64, 64], checked=4096, mismatches=0)
@@ -245,7 +271,7 @@ class HostModules(unittest.TestCase):
                 stack.enter_context(patch.object(modules.os, "sched_getaffinity", create=True, return_value=cpus))
                 bind = stack.enter_context(patch.object(modules.os, "sched_setaffinity", create=True))
                 lib = stack.enter_context(patch.object(modules.ctypes, "CDLL"))
-                lib.return_value.sched_getcpu.side_effect = lambda: next(iter(bind.call_args.args[1]))
+                lib.return_value.sched_getcpu.side_effect = lambda bind=bind: next(iter(bind.call_args.args[1]))
                 page = stack.enter_context(patch.object(modules, "_one_page", return_value=("PASS", "ok")))
                 path = stack.enter_context(patch.object(modules, "Path"))
                 path.return_value.glob.side_effect = [
@@ -315,6 +341,25 @@ class ScopedPermissions(unittest.TestCase):
         self.assertEqual(argv, ["/usr/bin/dd", "if=/dev/nvme1n1", "of=/dev/null", "bs=4096",
                                 "count=1", "iflag=direct,nofollow,nonblock"])
         self.assertTrue(0 < timeout <= 2)
+
+    def test_protected_cpu_topology_retries_only_the_exact_attribute(self):
+        from gb300 import worker
+        self.ctx.sudo.side_effect = [self.proc(0, out=b"0\n"), self.denied]
+        with patch.object(modules.os, "sched_getaffinity", create=True, return_value={0, 1, 2}), \
+                patch.object(modules.os, "sched_setaffinity", create=True) as bind, \
+                patch.object(modules.ctypes, "CDLL") as lib, \
+                patch.object(modules.Path, "read_text", side_effect=[PermissionError(), PermissionError(), "2"]):
+            lib.return_value.sched_getcpu.side_effect = [0, 2]
+            result = self.plan("05_cpu")
+        self.assertEqual([row["status"] for row in result["rows"][:3]], ["PASS", "UNKNOWN", "PASS"])
+        self.assertEqual(result["rows"][1]["details"]["skip_reason"], "permission")
+        bind.assert_called_with(0, {0, 1, 2})
+        self.assertEqual(self.ctx.sudo.call_count, 2)
+        for i, call in enumerate(self.ctx.sudo.call_args_list):
+            argv = call.args[0]
+            self.assertEqual(argv, ["/usr/bin/cat", f"/sys/devices/system/cpu/cpu{i}/topology/thread_siblings_list"])
+            self.assertTrue(worker._approved(argv))
+            self.assertFalse(worker._approved([argv[0], argv[1].replace("thread_siblings_list", "unused")]))
 
     def test_denied_read_is_not_a_skip_and_short_reads_cannot_pass(self):
         self.mock_block()

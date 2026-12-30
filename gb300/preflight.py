@@ -138,6 +138,15 @@ def coverage(ctx, trays, offline=()):
         ctx.add("rack", f"{sec}/{key}", status, f"{key} 版本分布 {dict(values)}",dict(versions=dict(values)))
 
 
+def _sdr_temperature_reason(sdr):
+    # Even partial evidence can reveal heat that a second source misses.
+    for kind, limit in (("cpu", 75), ("gpu", 65), ("hbm", 75)):
+        highest = sdr.get("details", {}).get(f"max_{kind}_temperature_c")
+        if highest is not None and (type(highest) not in (int, float) or not 0 < highest < limit):
+            return f'BMC 报告 {kind.upper()} 温度异常，{sdr["summary"]}'
+    return ""
+
+
 def active_reason(ctx, snapshot, trays, modules=None, offline=()):
     if snapshot.get("interlocks_ok") is not True or snapshot.get("operation_permitted") is not True:
         return "联锁或现场许可未确认，禁止主动验证"
@@ -216,6 +225,8 @@ def active_reason(ctx, snapshot, trays, modules=None, offline=()):
             row = by.get(key, {})
             if row.get("status") != "PASS":
                 return f'{tray["tray"]} {key[0]}/{key[1]} 未通过，{row.get("summary", "无记录")}'
+        if reason := _sdr_temperature_reason(by["bmc", "SDR"]):
+            return tray["tray"] + " " + reason
         cpu = by["cpu","temperature"]["details"].get("temperature_c")
         if type(cpu) not in (int, float) or not 0 < cpu < 75:
             return tray["tray"] + " CPU 温度未达保守启动条件"
@@ -290,8 +301,11 @@ def tray_reason(ctx, tray):
         repeated = rack["rack", device]["details"]["duplicates"]
         if by.get(key, {}).get("details", {}).get(field) in repeated:
             return device + "重复，避免向同一托盘重复下发"
-    if by.get(("bmc", "SDR"), {}).get("status") == "FAIL":
-        return "BMC 传感器告警，" + by["bmc", "SDR"]["summary"]
+    sdr = by.get(("bmc", "SDR"), {})
+    if sdr.get("status") == "FAIL":
+        return "BMC 传感器告警，" + sdr["summary"]
+    if reason := _sdr_temperature_reason(sdr):
+        return reason
     cpu = by.get(("cpu", "temperature"), {})
     value = cpu.get("details", {}).get("temperature_c")
     if cpu.get("status") == "FAIL" or (value is not None and (

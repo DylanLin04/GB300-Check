@@ -99,6 +99,10 @@ class Shelves(unittest.TestCase):
         for attrs, status in (
             ({"LineInputStatus": "LossOfInput"}, "FAIL"),
             ({"LineInputStatus": "OutOfRange"}, "FAIL"),
+            ({"PowerState": "Off"}, "FAIL"),
+            ({"PowerEnabled": False}, "FAIL"),
+            ({"Metrics": {"InputPowerWatts": {"Status": {"Health": "Critical"}, "Reading": 55}}}, "FAIL"),
+            ({"PowerState": "PoweringOn"}, "UNKNOWN"),
             ({"Status": {"State": "Absent"}}, "UNKNOWN"),
             ({"Status": dict(GOOD, HealthRollup="Critical")}, "FAIL"),
             ({"Status": dict(GOOD, Health="Warning")}, "WARN"),
@@ -109,6 +113,22 @@ class Shelves(unittest.TestCase):
                 client = Fake(PSUS, {PSUS: {"Members": [module("1", **attrs)]}})
                 self.assertEqual([r["status"] for r in supply.probe(client, "PS04")], [status, status])
 
+    def test_known_power_alarm_survives_unreadable_children(self):
+        chassis = ROOT + "Chassis/Shelf"
+        subsystem = chassis + "/PowerSubsystem"
+        for failing in (chassis, subsystem):
+            docs = {chassis: {"PowerSubsystem": link(subsystem)}, subsystem: {"PowerSupplies": link(PSUS)},
+                    PSUS: ReadError("只读权限不足", "permission")}
+            docs[failing]["Status"] = {"Health": "Critical"}
+            with self.subTest(failing=failing):
+                head, = supply.probe(Fake(chassis, docs), "PS02")
+                self.assertEqual(head["status"], "FAIL")
+                self.assertIn("严重告警", head["summary"])
+                self.assertIn("只读权限不足", head["summary"])
+                docs[PSUS] = {"Members": [module("ok")]}
+                head, child = supply.probe(Fake(chassis, docs), "PS02")
+                self.assertEqual((head["status"], child["status"]), ("FAIL", "PASS"))
+
     def test_empty_duplicate_or_non_rectifier_never_passes(self):
         for members in ([], [module("x"), module("x")], [module("x", PowerSupplyType="DCRegulator")]):
             with self.subTest(members=members):
@@ -117,8 +137,8 @@ class Shelves(unittest.TestCase):
 
 
 class Meter(unittest.TestCase):
-    def test_no_ambiguous_mains_or_first_member_guessing(self):
-        client = Fake(ROOT, {
+    def meter(self, path=ROOT):
+        return Fake(path, {
             ROOT: {"PowerEquipment": link(EQUIP)},
             EQUIP: {"RackPDUs": link(EQUIP + "/RackPDUs")},
             EQUIP + "/RackPDUs": collection(PDU),
@@ -126,6 +146,50 @@ class Meter(unittest.TestCase):
             PDU + "/Mains": collection(MAIN),
             MAIN: dict(CircuitType="Mains", Status=GOOD, PowerState="On", PowerWatts={"Reading": 1234}),
         })
+
+    def test_selected_pdu_faults_survive_good_and_unreadable_mains(self):
+        for path in (ROOT, EQUIP, EQUIP + "/RackPDUs", PDU):
+            for attrs, text in ((dict(Status={"Health": "Critical"}), "严重告警"),
+                                (dict(PowerState="Off"), "电源关闭"),
+                                (dict(PowerEnabled=False), "电源关闭"),
+                                (dict(Status=dict(GOOD, HealthRollup="Critical")), "汇总状态")):
+                with self.subTest(path=path, attrs=attrs):
+                    client = self.meter(path)
+                    client.docs[PDU].update(attrs)
+                    row, = supply.probe(client, "A")
+                    self.assertEqual(row["status"], "FAIL")
+                    self.assertEqual(row["details"]["pdu"]["source"], PDU)
+                    self.assertEqual(row["details"]["circuit_status"], "PASS")
+                    self.assertEqual(row["details"]["watts"], 1234)
+                    self.assertIn(text, row["summary"])
+                    self.assertNotIn("回路断开", row["summary"])
+                    client.docs[MAIN] = ReadError("只读权限不足", "permission")
+                    row, = supply.probe(client, "W")
+                    self.assertEqual(row["status"], "FAIL")
+                    self.assertEqual(row["details"]["circuit_status"], "UNKNOWN")
+                    self.assertIn("只读权限不足", row["summary"])
+                    self.assertIn(text, row["summary"])
+
+    def test_other_paths_cannot_lend_a_fault_or_a_reading_to_selected_pdu(self):
+        client = self.meter()
+        for path in (ROOT, EQUIP, EQUIP + "/RackPDUs", PDU + "/Mains"):
+            client.docs[path]["Status"] = {"Health": "Critical"}
+        self.assertEqual(supply.probe(client, "A")[0]["status"], "PASS")
+        other = EQUIP + "/RackPDUs/2"
+        client.docs[other] = {"Status": {"Health": "Critical"}}
+        client.docs[EQUIP + "/RackPDUs"] = collection(PDU, other)
+        with self.assertRaisesRegex(ReadError, "RackPDUs"):
+            supply.probe(client, "A")
+        client.path = PDU
+        self.assertEqual(supply.probe(client, "A")[0]["status"], "PASS")
+        client.docs[PDU]["Mains"] = link(other + "/Mains")
+        client.docs[other + "/Mains"] = collection(other + "/Mains/1")
+        client.docs[other + "/Mains/1"] = dict(PowerState="Off")
+        with self.assertRaisesRegex(ReadError, "属于所选 PDU"):
+            supply.probe(client, "A")
+
+    def test_no_ambiguous_mains_or_first_member_guessing(self):
+        client = self.meter()
         result, = supply.probe(client, "A")
         self.assertEqual(result["status"], "PASS")
         self.assertEqual(result["details"]["source"], MAIN)
@@ -138,6 +202,7 @@ class Meter(unittest.TestCase):
     def test_measurement_is_independent_from_live_feed(self):
         for attrs, state in (({"PowerState": "On"}, "PASS"), ({"PowerState": "Off"}, "FAIL"),
                              ({"BreakerState": "Tripped"}, "FAIL"), ({"PowerEnabled": False}, "FAIL"),
+                             ({"PowerState": "On", "PowerWatts": {"Status": {"Health": "Critical"}}}, "FAIL"),
                              ({"Voltage": {"Reading": 220}}, "PASS"),
                              ({"PowerWatts": {"Reading": 0}}, "UNKNOWN"), ({}, "UNKNOWN")):
             with self.subTest(attrs=attrs):

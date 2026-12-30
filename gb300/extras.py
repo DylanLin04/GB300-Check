@@ -172,6 +172,10 @@ def _dmi(ctx):
         info = dict(vendor=data[vendor], model=data[model], serial=data[serial], firmware=data[fw])
         if device == "system":
             info.update(data)
+        # BIOS placeholders are not identities. Keep the original DMI field
+        # for diagnosis without blocking the whole rack as duplicate trays.
+        if not _valid(info["serial"]):
+            info["serial"] = ""
         ctx.add("host", device, "UNKNOWN" if missing else "PASS",
                 f"{data[model]} · {data[serial]} · {data[fw]}" + (" 缺少 " + ", ".join(missing) if missing else ""), info, "sysfs")
     rc, text = ctx.cmd("host_dmi", ["dmidecode", "--type", "2,4,17"])
@@ -218,6 +222,11 @@ def _diagnostic(ctx, key):
     return getattr(ctx, "raw", {}).get(key, {}).get("stderr", "").strip()
 
 
+def _ipmi_read_error(message):
+    return bool(re.search(r"\b(failed|failure|errors?|unable to|cannot|could not|timed out|timeout|"
+                          r"invalid response|no response|truncated|denied)\b", message, re.I))
+
+
 def _sdr_alarm(key, state, value):
     alert_codes = {"cr", "nr", "nc", "lnc", "lcr", "lnr", "unc", "ucr", "unr", "fail", "critical", "warning"}
     if state in alert_codes:
@@ -236,12 +245,22 @@ def _sdr_alarm(key, state, value):
         r"(?:^|[,|;])\s*(?:state\s+asserted|assertion\s+of\s+state|asserted)(?=$|[,|;\s])", reading, re.I))
 
 
+def _die_sensor(name):
+    # Match die readings only. Exclude margins, limits, air and VRM channels.
+    match = re.fullmatch(r"(cpu|grace|gpu|hbm)[ _-]*\d*(?:[ _-]*(?:die|pkg|package))?"
+                         r"(?:[ _-]*temp(?:erature)?)?", name, re.I)
+    if match:
+        kind = match[1].lower()
+        return "cpu" if kind == "grace" else kind
+    if re.fullmatch(r"gpu[ _-]*\d*[ _-]*hbm[ _-]*\d*(?:[ _-]*temp(?:erature)?)?", name, re.I):
+        return "hbm"
+
+
 def _sdr(ctx):
     rc, raw = ctx.cmd("host_sdr", ["ipmitool", "sdr", "elist", "all"], seconds=35)
-    read_error = bool(re.search(r"\b(failed|failure|errors?|unable to|cannot|could not|timed out|timeout|"
-                                r"invalid response|no response|truncated|denied)\b", _diagnostic(ctx, "host_sdr"), re.I))
+    read_error = _ipmi_read_error(_diagnostic(ctx, "host_sdr"))
     sensors, alarms, unknown, inactive = [], [], [], []
-    cpu_temps = {}
+    temps = {"cpu": {}, "gpu": {}, "hbm": {}}
     valid = measured = 0
     for line in raw.splitlines():
         cells = [s.strip() for s in line.split("|", 4)]
@@ -254,6 +273,14 @@ def _sdr(ctx):
         if _sdr_alarm(key, state, value):
             alarms.append(key)
             continue
+        match = re.fullmatch(r"([+-]?[0-9]{1,3}(?:\.[0-9]+)?)\s*(?:degrees?\s*|°)?C", value, re.I)
+        kind = _die_sensor(key) if match else None
+        if kind:
+            if float(match[1]) <= 0:
+                unknown.append(key)
+                continue
+            name = f"SDR {cells[1]} {key}"
+            temps[kind][name] = max(temps[kind].get(name, 0), float(match[1]))
         no_data = value.lower() in ("", "na", "n/a", "disabled", "no reading", "not available", "ns", "-")
         absent = re.search(r"\b(?:device absent|entity absent|device removed|not present)\b", value, re.I)
         critical = re.search(r"cpu|grace|gpu|hbm|thermal|fan|inlet|ambient|exhaust|psu|power|pwr|"
@@ -264,32 +291,40 @@ def _sdr(ctx):
         elif state != "ok" or no_data or absent or not _valid(value):
             unknown.append(key)
         else:
-            # Do not treat thermal margins, limits or VRM temperatures as CPU die temperatures.
-            match = re.fullmatch(r"([+-]?[0-9]{1,3}(?:\.[0-9]+)?)\s*(?:degrees?\s*|°)?C", value, re.I)
-            if match and re.fullmatch(r"(?:cpu|grace)[ _-]*\d*(?:[ _-]*(?:die|pkg|package))?"
-                                      r"(?:[ _-]*temp(?:erature)?)?", key, re.I):
-                if float(match[1]) <= 0:
-                    unknown.append(key)
-                    continue
-                name = f"SDR {cells[1]} {key}"
-                cpu_temps[name] = max(cpu_temps.get(name, 0), float(match[1]))
             valid += 1
             # A list of present devices alone is not evidence of live monitoring.
             reading = match or re.fullmatch(
                 r"([+]?\d+(?:\.\d+)?)\s*(?:[mk]?(?:volts?|watts?|amps?|[VAW])|rpm)", value, re.I)
             if reading and float(reading[1]) > 0:
                 measured += 1
-    state = "FAIL" if alarms else "UNKNOWN" if rc or read_error or unknown or not measured else "PASS"
+    highest = {kind: max(group.values(), default=None) for kind, group in temps.items()}
+    hot = any((highest[kind] or 0) >= limit for kind, limit in (("cpu", 95), ("gpu", 85), ("hbm", 95)))
+    state = "FAIL" if alarms or hot else "UNKNOWN" if rc or read_error or unknown or not measured else "PASS"
     note = (f"传感器 {len(sensors)}，有效 {valid}，其中实测 {measured}，事件或未启用 {len(inactive)}，"
             f"告警 {alarms}，待核 {len(unknown)}")
     if rc or read_error:
         note += "，读取不完整，请查 host_sdr"
     if not measured:
         note += "，未取得正值的温度、电压、电流、功率或转速读数"
+    for kind, value in highest.items():
+        if value is not None:
+            note += f"，{kind.upper()} 最高 {value:.1f} °C"
     details = dict(sensors=sensors, alarms=alarms, unknown=unknown, inactive=inactive,
-                   valid=valid, measured=measured, read_error=read_error)
+                   valid=valid, measured=measured, read_error=read_error,
+                   **{f"max_{kind}_temperature_c": value for kind, value in highest.items()})
     ctx.add("bmc", "SDR", state, note, details, "host_sdr")
-    return cpu_temps if state == "PASS" else {}
+    return temps["cpu"] if state == "PASS" or (highest["cpu"] or 0) >= 95 else {}
+
+
+def _sel_alert(line):
+    fields = [s.strip() for s in line.split("|")]
+    if fields[-1].lower() == "deasserted":
+        return False
+    if fields[-1].lower() == "asserted":
+        fields.pop()
+    sensor, event = fields[-2:] if len(fields) >= 2 else ("", fields[-1])
+    return (_sdr_alarm(sensor, "", event)
+            or bool(re.search(r"\b(?:uncorrectable|threshold)\b", event, re.I)))
 
 
 def _bmc(ctx):
@@ -314,14 +349,18 @@ def _bmc(ctx):
     cpu_temps = _sdr(ctx)
     rc, raw = ctx.cmd("host_sel", ["ipmitool", "sel", "list", "last", "32"], seconds=4)
     events = [line for line in raw.splitlines() if "|" in line]
-    flagged = [line for line in events if re.search(
-        r"critical|uncorrectable|non-recoverable|thermal trip|overheat|fault|failure|error|shutdown|threshold", line, re.I)]
+    flagged = [line for line in events if _sel_alert(line)]
     # Some ipmitool builds send the empty-log notice to stderr.
-    message = "\n".join(filter(None, (raw.strip(), _diagnostic(ctx, "host_sel"))))
+    diagnostic = _diagnostic(ctx, "host_sel")
+    message = "\n".join(filter(None, (raw.strip(), diagnostic)))
     empty = message.lower().rstrip(".") == "sel has no entries"
-    state = "WARN" if flagged else "UNKNOWN" if rc or not (events or empty) else "PASS"
-    ctx.add("bmc", "SEL", state, f"最近 {len(events)} 条历史事件，{len(flagged)} 条需复核",
-            dict(events=len(events), flagged=flagged), "host_sel")
+    partial = bool(rc or _ipmi_read_error(diagnostic) or any(
+        line.strip() and "|" not in line for line in raw.splitlines() if not empty))
+    state = "UNKNOWN" if partial or not (events or empty) else "WARN" if flagged else "PASS"
+    note = f"最近 {len(events)} 条历史事件，{len(flagged)} 条需复核"
+    if partial:
+        note += "，读取不完整，请查 host_sel"
+    ctx.add("bmc", "SEL", state, note, dict(events=len(events), flagged=flagged, read_error=partial), "host_sel")
     return cpu_temps
 
 

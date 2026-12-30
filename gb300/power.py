@@ -20,9 +20,10 @@ def guard(ctx, ids, key):
     rc, out = ctx.cmd(key, ["nvidia-smi", "--query-gpu=index,uuid,temperature.gpu,utilization.gpu",
                             "--format=csv,noheader,nounits"], seconds=2)
     rows = list(csv.reader(out.splitlines(), skipinitialspace=True))
-    if rc or len(rows) != GPU_COUNT or len(set(ids)) != GPU_COUNT or any(len(r) != 4 for r in rows):
+    expected_ids = [uid.lower() for uid in ids]
+    if rc or len(rows) != GPU_COUNT or len(set(expected_ids)) != GPU_COUNT or any(len(r) != 4 for r in rows):
         return "GPU 清单不完整"
-    if sorted((r[0], r[1]) for r in rows) != list(zip(("0", "1", "2", "3"), ids)):
+    if sorted((r[0], r[1].lower()) for r in rows) != list(zip(("0", "1", "2", "3"), expected_ids)):
         return "GPU 身份变化"
     if any(not r[2].isdigit() or not 0 < int(r[2]) < 65 or r[3] != "0" for r in rows):
         return "GPU 温度或利用率不满足空闲条件"
@@ -33,7 +34,7 @@ def guard(ctx, ids, key):
     rc, xml = ctx.cmd(key + "_hbm", ["nvidia-smi", "-q", "-x"], seconds=2)
     try:
         cards = ET.fromstring(xml).findall("gpu") if not rc else []
-        if len(cards) != GPU_COUNT or {c.findtext("uuid") for c in cards} != set(ids):
+        if len(cards) != GPU_COUNT or {(c.findtext("uuid") or "").lower() for c in cards} != set(expected_ids):
             return "HBM 温度身份不可核实"
         if any(not 0 < float((card.findtext("temperature/memory_temp") or
                 card.findtext("temperature/memory_temperature") or "").split()[0]) < 75 for card in cards):
@@ -68,9 +69,12 @@ def tiny_once(ctx, source, mode, ids, key):
                     not isinstance(data["message"], str) or not data["message"].strip()):
                 raise ValueError
             return "FAIL", data["message"], data
-        if data["status"] != "PASS" or data["expected"] != expected:
+        # JSON false and 0.0 compare equal to integer 0 in Python. Compare
+        # canonical JSON here so only exact integer counts and sums pass.
+        reference = json.dumps(expected, sort_keys=True)
+        if data["status"] != "PASS" or json.dumps(data["expected"], sort_keys=True) != reference:
             raise ValueError
-        if data["observed"] != expected:
+        if json.dumps(data["observed"], sort_keys=True) != reference:
             return "FAIL", "结果不一致", data
         return "PASS", ("一次 64×64 FP32 乘法，核对 4096 项" if mode == "matrix" else "同托盘四卡一次 int32 求和") + "，逐值一致", data
     except (FileNotFoundError, PermissionError) as exc:

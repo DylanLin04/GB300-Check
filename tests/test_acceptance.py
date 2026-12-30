@@ -8,6 +8,7 @@ import tarfile
 import tempfile
 import unittest
 from unittest.mock import patch
+import warnings
 
 from gb300 import acceptance as cli, report_gen, session
 
@@ -60,6 +61,23 @@ class CliTest(unittest.TestCase):
                     with self.assertRaises(SystemExit) as error:
                         cli.parse(args)
                     self.assertEqual(error.exception.code, 2)
+
+    def test_blank_session_argument_never_launches_collection(self):
+        with patch.object(cli, "collect", side_effect=AssertionError("unexpected collection")):
+            for flag in ("--report", "--pack", "--finish"):
+                for blank in ("", "   "):
+                    with self.subTest(flag=flag, blank=blank), self.assertRaises(SystemExit) as error:
+                        cli.main([flag, blank])
+                    self.assertEqual(error.exception.code, 2)
+                self.assertEqual(cli.main([flag, "--output", str(self.root)]), 3)
+
+    def test_latest_ignores_backup_named_like_a_session(self):
+        folder = self.collect()
+        archive = self.root / "session_backup"
+        archive.mkdir()
+        for name in ("run_data.json", "SHA256SUMS"):
+            (archive / name).write_text("backup")
+        self.assertEqual(cli.find_session("latest", self.root), folder)
 
     def test_offline_deployment_needs_explicit_mode_and_valid_media(self):
         hosts = self.root/"hosts.txt"
@@ -120,6 +138,24 @@ class CliTest(unittest.TestCase):
         self.assertEqual([p.name for p in (folder / "raw").iterdir()], ["RACK.json"])
         self.assertTrue(any(r["device"] == "interlocks" and r["status"] == "SKIP" for r in doc["rows"]))
         self.assertIn("未放行主动验证", (folder / report_gen.output_names(folder)[0]).read_text(encoding="utf-8"))
+
+    def test_no_echo_fallback_for_out_of_band_password(self):
+        urls = self.root / "bmc.txt"
+        urls.write_text("".join(f"https://bmc{i}.rack.local\n" for i in range(18)))
+        def fallback(_):
+            warnings.warn("echo enabled", cli.getpass.GetPassWarning, stacklevel=2)
+            raise AssertionError("attempted echoed input")
+        with patch.object(cli.sys.stdin, "isatty", return_value=True), patch("builtins.input", return_value="readonly"), \
+                patch.object(cli.getpass, "getpass", side_effect=fallback), self.assertRaisesRegex(ValueError, "隐藏"):
+            list(cli._bmc(urls, [], None))
+
+    def test_progress_only_lists_selected_functional_modules(self):
+        cli.rack_progress([], True, ["08_network"])
+        self.assertNotIn("矩阵校验", self.out.getvalue())
+        self.assertNotIn("NCCL", self.out.getvalue())
+        cli.rack_progress([], True, ["02_comm_nvlink"])
+        self.assertNotIn("矩阵校验", self.out.getvalue())
+        self.assertIn("NCCL", self.out.getvalue())
 
     def test_credentials_in_nested_objects_are_rejected_before_saving(self):
         site = self.root / "site.json"

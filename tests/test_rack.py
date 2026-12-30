@@ -515,7 +515,7 @@ class RackRun(unittest.TestCase):
         for value in (None, 0, -1):
             with self.subTest(refreshed=value):
                 new = dict(self.snapshot, rack_w=value, captured_at=(start + dt.timedelta(seconds=1)).isoformat())
-                self.after_tray = lambda i, path: path.write_text(json.dumps(new))
+                self.after_tray = lambda i, path, new=new: path.write_text(json.dumps(new))
                 self.assertEqual(self.invoke(), 2 if value == -1 else 1)
                 self.assertEqual(self.active, [0])
                 gates = json.loads((self.folder / "raw/RACK.json").read_text())["active_snapshots"]
@@ -537,7 +537,7 @@ class RackRun(unittest.TestCase):
             with self.subTest(fields=list(change), expected=expected):
                 new = dict(self.snapshot, captured_at=(start + dt.timedelta(seconds=1)).isoformat())
                 new.update(change)
-                self.after_tray = lambda i, path: path.write_text(json.dumps(new))
+                self.after_tray = lambda i, path, new=new: path.write_text(json.dumps(new))
                 self.assertEqual(self.invoke(), expected)
                 self.assertEqual(self.active, [0])
                 self.assertEqual(len(self.actions), 5)
@@ -552,7 +552,7 @@ class RackRun(unittest.TestCase):
     def test_bad_export_does_not_leak_or_resume(self):
         for bad in (None, "{", '{"token": "do-not-save"}'):
             with self.subTest(bad=bad):
-                self.after_tray = lambda i, path: path.unlink() if bad is None else path.write_text(bad)
+                self.after_tray = lambda i, path, bad=bad: path.unlink() if bad is None else path.write_text(bad)
                 self.assertEqual(self.invoke(), 1)
                 self.assertEqual(self.active, [0])
                 raw = (self.folder / "raw/RACK.json").read_text()
@@ -584,7 +584,7 @@ class RackRun(unittest.TestCase):
         for refresh, limit in ((False, 13), (True, 18)):
             moment = start
 
-            def advance(i, path):
+            def advance(i, path, refresh=refresh):
                 nonlocal moment
                 moment += dt.timedelta(seconds=20)
                 if refresh:

@@ -1,8 +1,6 @@
 """Bounded, same-origin Redfish GETs for the independently managed rack devices."""
 import base64
 import http.client
-import json
-import math
 import re
 import ssl
 import threading
@@ -90,20 +88,6 @@ def location(url):
         raise ReadError("请核对 HTTPS 地址和 Redfish 资源路径", "prerequisite") from None
 
 
-def _unique(pairs):
-    data = dict(pairs)
-    if len(data) != len(pairs):
-        raise ValueError
-    return data
-
-
-def _number(value):
-    result = float(value)
-    if not math.isfinite(result):
-        raise ValueError
-    return result
-
-
 class Client:
     def __init__(self, url, user, password, ca_file=None):
         self.origin, self.path = location(url)
@@ -160,9 +144,7 @@ class Client:
                     raise ReadError("响应数据达到读取上限", "")
             if getattr(resp, "length", None) not in (None, 0):
                 raise ReadError("未读到完整的响应", "")
-            data = json.loads(raw, object_pairs_hook=_unique, parse_constant=_number, parse_float=_number)
-            if not isinstance(data, dict) or "error" in data:
-                raise ReadError("控制器未返回有效的 Redfish 资源", "")
+            data = redfish._decode(raw)
             if "@odata.id" in data and _path(data["@odata.id"], self.origin) != path.partition("?")[0]:
                 raise ReadError("响应资源与请求路径不符", "")
             return data
@@ -272,14 +254,20 @@ class Client:
                             if base and path.rpartition("/")[0] != base:
                                 raise ReadError("资源链接不属于当前设备清单", "")
                             if path in ids:
-                                raise ReadError("设备资源链接重复", "")
+                                gap = ReadError("设备资源链接重复", "")
+                                # An expanded duplicate can contain an alarm. Retain it as
+                                # incomplete evidence, but never fetch the same URI again.
+                                if not isinstance(item, dict) or not ("Status" in item or "PowerState" in item):
+                                    raise gap
                             ids.add(path)
                         data = self.get(item)
                         ident = data.get("Id", data.get("MemberId"))
                         if base and type(ident) in (str, int):
                             key = ("member", str(ident))
                             if key in ids:
-                                raise ReadError("设备清单内的标识重复", "")
+                                gap = ReadError("设备清单内的标识重复", "")
+                                if not ("Status" in data or "PowerState" in data):
+                                    raise gap
                             ids.add(key)
                         records.append(data)
                     except ReadError as exc:

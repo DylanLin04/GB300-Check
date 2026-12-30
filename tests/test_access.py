@@ -100,6 +100,18 @@ class DeviceAccess(unittest.TestCase):
 
 
 class SudoPreflight(unittest.TestCase):
+    def test_parent_directory_denial_does_not_abort_other_probes(self):
+        config = Path("/etc/nvidia-imex/nodes_config.cfg")
+        def unreadable(path):
+            if path == config:
+                raise PermissionError()
+            raise FileNotFoundError()
+
+        with patch.object(Path, "stat", unreadable), patch.object(access, "_attribute", return_value="1"), \
+                patch.object(access, "_nodes", return_value=[]), patch.object(os.path, "isfile", return_value=False):
+            self.assertEqual(list(access._required()), [
+                ["/usr/bin/cat", str(config)], ["/usr/bin/dmesg", "--color=never"]])
+
     def test_restricted_ipmi_and_nvme_commands_match_runtime(self):
         from gb300 import worker
         devices = [Path("/dev/nvme4"), Path("/dev/nvme1n1")]
@@ -141,6 +153,28 @@ class SudoPreflight(unittest.TestCase):
             self.assertNotIn("test-pass", str(cmd))
             self.assertEqual(call.kwargs["stdout"], subprocess.DEVNULL)
         self.assertEqual(run.call_args_list[2].kwargs["input"], b"test-pass\n")
+
+    def test_passwordless_listing_may_still_require_authentication(self):
+        import subprocess
+        from types import SimpleNamespace
+        ok = SimpleNamespace(returncode=0, stderr=b"")
+        need = SimpleNamespace(returncode=1, stderr=b"sudo: a password is required")
+        queries = [["/usr/sbin/nvme", "smart-log", "/dev/nvme0", "-o", "json"]]
+        with patch.object(access, "device_gaps", return_value=[]), \
+                patch.object(access, "_required", return_value=queries), patch.object(os, "geteuid", return_value=501), \
+                patch("pwd.getpwuid", return_value=SimpleNamespace(pw_name="account")), \
+                patch.object(subprocess, "run", side_effect=[ok, need, ok, need, ok, ok, ok]) as run:
+            self.assertTrue(access.check()["password"])
+            self.assertTrue(access.check(b"test-input")["authenticated"])
+            self.assertFalse(access.check()["password"])
+        for call in run.call_args_list:
+            cmd = call.args[0]
+            self.assertIn("-k", cmd)
+            self.assertNotIn("test-input", str(cmd))
+            if "-v" in cmd:
+                self.assertNotIn("/usr/sbin/nvme", cmd)
+            else:
+                self.assertIn("-l", cmd)
 
     def test_first_rejected_password_cannot_be_sent_to_the_rest(self):
         from gb300 import deploy

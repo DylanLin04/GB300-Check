@@ -77,7 +77,11 @@ def inventory():
             available.add(name)
         if absent and (name in installed or name in available):
             print(f"保留现场 {name}，未找到 {'、'.join(absent)}，请核对命令路径和权限", file=sys.stderr)
-    if re.search(r"(?m)^\s*libnccl\.so\.2\s", command("ldconfig", "-p")):
+    paths = ["/usr/lib/aarch64-linux-gnu", "/usr/local/lib"]
+    if os.geteuid():
+        paths.extend(d for d in os.environ.get("LD_LIBRARY_PATH", "").split(":") if os.path.isabs(d))
+    if (re.search(r"(?m)^\s*libnccl\.so\.2\s", command("ldconfig", "-p"))
+            or any(os.path.isfile(os.path.join(d, "libnccl.so.2")) for d in paths)):
         available.add("libnccl2")
     if pyverbs_ready():
         available.add(PYVERBS)
@@ -212,13 +216,22 @@ def main(args):
         return
     approved = None
     previous = Path("plan.log")
-    if mode == "install" and (previous.exists() or previous.is_symlink()):
+    if mode == "install":
         if previous.is_symlink() or not previous.is_file() or previous.stat().st_size > 1024 * 1024:
             raise ValueError("预演记录无效")
         packages = re.findall(r"(?m)^待补装 (.+)$", previous.read_text())
         if len(packages) != 1:
             raise ValueError("无法从预演记录确认安装范围")
         approved = set(packages[0].split())
+        # 提权后的环境可能看不到登录账号的 NCCL、Pyverbs 或厂商工具。
+        # 保留普通账号预演时可用的工具，新增依赖仍须通过 simulate 核对。
+        for name in sorted(missing - approved):
+            print(f"保留预演环境中的 {name}，请用原账号复查")
+        existing.update(missing - approved)
+        missing.intersection_update(approved)
+        if not missing:
+            print("本次无可补装软件")
+            return
     with TemporaryDirectory(prefix="gb300-debs-", dir="/var/tmp") as folder:
         work = Path(folder)
         available = index_packages(work, existing)

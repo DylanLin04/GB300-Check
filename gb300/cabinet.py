@@ -84,18 +84,34 @@ def _identities(records, trays):
                 serials[serial.lower()].append(row)
             elif row["status"] == "PASS":
                 _unknown(row, "缺少序列号，无法确认设备唯一")
+    affected_shelves = set()
     for entries in serials.values():
         if len(entries) > 1:
             for row in entries:
+                if row["device"].startswith("PS"):
+                    affected_shelves.add(row["device"].split("/")[0])
                 _unknown(row, "管理设备序列号重复，请核对位置和地址")
                 if row["device"].startswith("NV"):
                     for i in (1, 2):
                         _unknown(records[row["device"] + f"/{i}"], "所属交换托盘重复")
+    # Per-controller totals precede the rack-wide identity check. Recount the
+    # affected shelves so their own rows agree with the rack and module rows.
+    passed = Counter(name.split("/")[0] for name, r in records.items()
+                     if name.startswith("PS") and "/" in name and r["status"] == "PASS")
+    for name in targets.SHELVES:
+        if name in records and "passed" in records[name]["details"]:
+            shelf = records[name]
+            shelf["details"]["passed"] = passed[name]
+            if name in affected_shelves:
+                _unknown(shelf, "整流模块序列号重复，请核对各电源框和槽位")
+            shelf["summary"] += f"，通过 {passed[name]} 个"
     chips = defaultdict(list)
     for name, row in records.items():
         data = row["details"]
         if name.startswith("NV") and "/" in name and data.get("source"):
-            chips[data.get("host"), data["source"]].append(row)
+            host = data.get("host")
+            origin = readonly.location("https://" + host)[0] if host else None
+            chips[origin, data["source"]].append(row)
     for entries in chips.values():
         if len(entries) > 1:
             for row in entries:

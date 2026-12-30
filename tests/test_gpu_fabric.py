@@ -4,7 +4,7 @@ import unittest
 from unittest.mock import Mock, patch
 from uuid import UUID
 
-from tools import gpu_fabric_once as probe
+from tools import gpu_fabric_once as probe, gpu_gemm_bench as local
 
 
 IDS = [f"GPU-00000000-0000-0000-0000-{i:012d}" for i in (1, 2, 3)]
@@ -112,7 +112,7 @@ class TestFabric(unittest.TestCase):
         with patch.object(probe, "_load", return_value=self.src):
             for message in (dict(uuid=IDS[0], size=SIZE), dict(uuid=IDS[1], size=SIZE*2)):
                 with self.assertRaisesRegex(RuntimeError, "对端身份"):
-                    probe.run(plan(0), lambda _: message)
+                    probe.run(plan(0), lambda _, expected=message: expected)
             with self.assertRaisesRegex(RuntimeError, "校验确认"):
                 probe.run(plan(0), Mock(side_effect=[dict(uuid=IDS[1], size=SIZE), {}]))
         with patch.object(probe, "_load", return_value=self.dst):
@@ -146,3 +146,9 @@ class TestFabric(unittest.TestCase):
             self.assertEqual(caught.exception.reason, reason)
         with self.assertRaises(RuntimeError):
             probe._check(700, Mock(__name__="cuMemcpyDtoD_v2"), ())
+
+    def test_local_cuda_permission_denial_after_initialization(self):
+        for name, scope in (("cuDevicePrimaryCtxRetain", "cuda"), ("cuLaunchKernel", "matrix")):
+            with self.assertRaises(local.MissingCapability) as error:
+                local._check(800, Mock(__name__=name), ())
+            self.assertEqual((error.exception.scope, error.exception.reason), (scope, "permission"))

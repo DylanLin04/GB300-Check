@@ -130,7 +130,7 @@ def preview(folder):
 def credentials(plan):
     """Ask once per named group, only after listing exactly which origins receive the login."""
     groups = defaultdict(list)
-    for label, (url, group) in plan.endpoints.items():
+    for label, (_, group) in plan.endpoints.items():
         if group:
             groups[group].append(label)
     result = {}

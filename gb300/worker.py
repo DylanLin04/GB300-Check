@@ -46,10 +46,12 @@ _SYSFILES = re.compile(
     r"/proc/(?:meminfo|sys/kernel/random/boot_id)|/sys/(?:class/dmi/id/(?:sys_vendor|product_(?:name|serial|version|sku)|board_(?:vendor|name|serial|version)|"
     r"bios_(?:vendor|version|date)|chassis_(?:vendor|serial))"
     r"|devices/system/(?:edac/mc/mc[0-9]+/(?:ce_count|ue_count|mc_name)|node/node[0-9]+/meminfo)"
+    r"|devices/system/cpu/cpu[0-9]+/topology/thread_siblings_list"
     r"|class/thermal/thermal_zone[0-9]+/(?:type|temp)"
     r"|class/hwmon/hwmon[0-9]+/(?:name|temp[0-9]+_(?:input|label))"
     r"|bus/pci/devices/[0-9a-fA-F]{4,8}:[0-9a-fA-F]{2}:[0-9a-fA-F]{2}\.[0-7]/"
     r"(?:aer_dev_(?:correctable|nonfatal|fatal)|current_link_(?:speed|width)|max_link_width)"
+    r"|bus/pci/devices/[0-9a-f]{4}:[0-9a-f]{2}:[0-9a-f]{2}\.[0-7]/uevent"
     r"|class/block/nvme[0-9]+n[0-9]+/(?:device/serial|dev)"
     r"|class/nvme/nvme[0-9]+/(?:serial|model|firmware_rev|state|address|device/current_link_(?:speed|width))"
     rf"|class/net/{_IFACE}/(?:device/uevent|carrier_down_count)"
@@ -146,8 +148,18 @@ def _refused(tool, rc, err, out, key=""):
         return True
     # ipmitool probes several device aliases. The last ENOENT can mask EACCES on /dev/ipmi0.
     if tool == "ipmitool" and rc and re.search("could not open device at /dev/ipmi", err + out, re.I):
-        return any(os.path.exists(p) and not os.access(p, os.R_OK | os.W_OK)
-                   for p in ("/dev/ipmi0", "/dev/ipmi/0", "/dev/ipmidev/0"))
+        for path in ("/dev/ipmi0", "/dev/ipmi/0", "/dev/ipmidev/0"):
+            if os.path.exists(path):
+                if not os.access(path, os.R_OK | os.W_OK):
+                    return True
+            else:
+                # exists() also returns False for a non-traversable parent.
+                try:
+                    os.stat(path)
+                except PermissionError:
+                    return True
+                except OSError:
+                    continue
     return False
 
 

@@ -47,6 +47,36 @@ class OfflineInstall(unittest.TestCase):
         with patch.object(self.installer.shutil, "which", side_effect=lambda cmd: cmd in ("lspci", "ping")):
             self.assertEqual(self.installer.inventory(), {"pciutils", "iputils-ping", "libnccl2"})
 
+    def test_vendor_nccl_is_detected_without_loading_it(self):
+        self.command.side_effect = ["", "", "", "", "", ""]
+        with patch.dict(os.environ, {"LD_LIBRARY_PATH": ":/vendor/nccl:relative"}), \
+                patch.object(os, "geteuid", side_effect=[1001, 0]), \
+                patch.object(os.path, "isfile", side_effect=lambda p: p == "/vendor/nccl/libnccl.so.2"), \
+                patch.object(self.installer.shutil, "which", return_value=None), \
+                patch.object(self.installer, "pyverbs_ready", return_value=False):
+            self.assertIn("libnccl2", self.installer.inventory())
+            self.assertNotIn("libnccl2", self.installer.inventory())
+
+    def test_root_plan_keeps_login_only_tools_and_requires_a_preview(self):
+        script = self.installer
+        existing = set(script.TOOLS) - {"libnccl2", "ethtool"}
+        with patch.object(os, "geteuid", return_value=0), patch.object(script, "check_platform"), \
+                patch.object(script, "inventory", return_value=existing), patch.object(script, "Path") as path, \
+                patch.object(script, "TemporaryDirectory"), patch.object(script, "index_packages") as index, \
+                patch.object(script, "isolated_apt"), patch.object(script, "apply_plan") as apply, redirect_stdout(io.StringIO()):
+            log = path.return_value
+            log.is_symlink.return_value = False
+            log.is_file.return_value = False
+            with self.assertRaisesRegex(ValueError, "预演记录"):
+                script.main(["install"])
+            apply.assert_not_called()
+            log.is_file.return_value = True
+            log.stat.return_value.st_size = 32
+            log.read_text.return_value = "待补装 ethtool\n"
+            script.main(["install"])
+            self.assertEqual(apply.call_args.args[1], {"ethtool"})
+            self.assertIn("libnccl2", index.call_args.args[1])
+
     def test_private_index_excludes_existing_and_system_stack(self):
         script = self.installer
         with TemporaryDirectory() as folder:

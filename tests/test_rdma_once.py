@@ -173,7 +173,7 @@ class TestRdmaOnce(unittest.TestCase):
                     dict(gid=ipaddress.IPv6Address("fc00::1").exploded), dict(role=0),
                     dict(link_layer="Ethernet"), dict(mtu=0), dict(psn=-1)):
             with self.subTest(bad=bad), self.assertRaises(rd.Skip):
-                rd.run(plan(0, True), lambda meta: dict(peer, **bad))
+                rd.run(plan(0, True), lambda meta, bad=bad: dict(peer, **bad))
         with self.assertRaisesRegex(RuntimeError, "ready"):
             rd.run(plan(0, True), Mock(side_effect=[peer, {}]))
         self.assertEqual(self.fabric.ops, [])
@@ -181,7 +181,7 @@ class TestRdmaOnce(unittest.TestCase):
     def test_short_bad_or_missing_completion_is_not_success(self):
         wc = dict(wr_id=1, qp_num=31, status=0, opcode=128, byte_len=4096, vendor_err=0)
         for bad in (dict(status=3), dict(qp_num=33), dict(wr_id=2), dict(opcode=0), dict(byte_len=4095)):
-            cq = Obj(poll=lambda n: (1, [Obj(**dict(wc, **bad))]))
+            cq = Obj(poll=lambda n, bad=bad: (1, [Obj(**dict(wc, **bad))]))
             with self.subTest(bad=bad), self.assertRaises(RuntimeError):
                 rd._completion(self.v, cq, 31, True)
         with patch.object(rd.time, "monotonic", side_effect=[0, 0.01, 2.01]), \
@@ -203,6 +203,16 @@ class TestRdmaOnce(unittest.TestCase):
             rd.run(plan(1, True), exchange)
 
     def test_permissions_unsupported_and_bad_plans(self):
+        for code, reason in ((-rd.errno.EACCES, "permission"), (-rd.errno.ENOSYS, "unsupported")):
+            self.check_pci.side_effect = VerbsError("query_gid_table")
+            self.check_pci.side_effect.error_code = code
+            with self.assertRaises(rd.Skip) as got:
+                rd.run(plan(0, False), Mock())
+            self.assertEqual(got.exception.reason, reason)
+        self.check_pci.side_effect = VerbsError("unspecified")
+        self.check_pci.side_effect.error_code = -1
+        with self.assertRaises(RuntimeError):
+            rd.run(plan(0, False), Mock())
         for err, reason in ((PermissionError(13, "test"), "permission"),
                             (OSError(rd.errno.EOPNOTSUPP, "test"), "unsupported"),
                             (OSError(rd.errno.ENOMEM, "test"), "prerequisite")):
@@ -219,6 +229,11 @@ class TestRdmaOnce(unittest.TestCase):
 
 
 class TestBindings(unittest.TestCase):
+    def test_pyverbs_import_permission_denied(self):
+        with patch("builtins.__import__", side_effect=PermissionError()), self.assertRaises(rd.Skip) as got:
+            rd._verbs()
+        self.assertEqual(got.exception.reason, "permission")
+
     def test_absent_pyverbs(self):
         with patch.dict("sys.modules", {"pyverbs": None}), self.assertRaises(rd.Skip) as got:
             rd._verbs()

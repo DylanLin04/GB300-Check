@@ -153,6 +153,16 @@ class Cabinet(unittest.TestCase):
                 self.assertEqual(rows["bf3"]["status"], "PASS")
                 self.assertEqual(rows["NV09/2"]["status"], "PASS")
 
+    def test_duplicate_modules_also_update_shelf_totals(self):
+        rows = self.read(fault="duplicate")
+        for name in ("PS02", "PS03"):
+            self.assertEqual(rows[name]["status"], "UNKNOWN")
+            self.assertEqual(rows[name]["details"]["passed"], 5)
+            self.assertIn("通过 5 个", rows[name]["summary"])
+            self.assertNotIn("通过 6 个", rows[name]["summary"])
+        self.assertEqual(rows["PS01"]["status"], "PASS")
+        self.assertEqual(rows["psu"]["details"]["passed"], 46)
+
     def test_distinct_total_not_double_counted_and_one_feed_is_not_two(self):
         rows = self.read(config()+[f"W https://total{SENSOR}"])
         self.assertEqual(rows["rack_w"]["details"]["value"], 11500)
@@ -162,6 +172,23 @@ class Cabinet(unittest.TestCase):
         rows = self.read(config()[:-1]+[f"W https://total{SENSOR}"])
         self.assertEqual(rows["rack_w"]["status"], "PASS")
         self.assertNotEqual(rows["power"]["status"], "PASS")
+
+    def test_same_ipv6_circuit_cannot_count_twice(self):
+        lines = config()[:-2] + [f"A https://[fd00::1]{FEED}A", f"B https://[FD00:0:0:0:0:0:0:1]:443{FEED}A"]
+        rows = self.read(lines)
+        self.assertNotEqual(rows["power"]["status"], "PASS")
+        self.assertIsNone(rows["rack_w"]["details"]["value"])
+        for label in ("A", "B"):
+            self.assertIn("地址重复", rows[label]["summary"])
+
+    def test_same_asic_cannot_count_twice_by_controller_alias(self):
+        for hosts in (("Unit", "unit:443"), ("[fd00::1]", "[FD00:0:0:0:0:0:0:1]:443")):
+            with self.subTest(hosts=hosts):
+                records = {name: dict(device=name, status="PASS", summary="OK",
+                                      details=dict(host=host, source=ASIC+"1"))
+                           for name, host in zip(("NV01/1", "NV02/1", "NV03/1"), (*hosts, hosts[0]+":8443"))}
+                cabinet._identities(records, [])
+                self.assertEqual([row["status"] for row in records.values()], ["UNKNOWN", "UNKNOWN", "PASS"])
 
     def test_duplicate_circuits_and_inventory_holes(self):
         rows = self.read(config()[:-1]+[f"B https://meter:443{FEED}A/"])

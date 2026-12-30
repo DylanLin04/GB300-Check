@@ -4,6 +4,7 @@ import collections
 import http.client
 import ipaddress
 import json
+import math
 import re
 import ssl
 import threading
@@ -51,9 +52,9 @@ def _origin(url):
     if not name or parsed.netloc.endswith(":") or parsed.port == 0:
         raise ValueError
     if ":" in name:
-        ipaddress.IPv6Address(name)
-        if parsed.netloc != f"[{name}]" and parsed.netloc != f"[{name}]:{parsed.port}":
+        if parsed.netloc.lower() not in (f"[{name}]", f"[{name}]:{parsed.port}"):
             raise ValueError
+        name = str(ipaddress.IPv6Address(name))
     elif not all(re.fullmatch(r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?", label)
                  for label in name.split(".")):
         raise ValueError
@@ -108,6 +109,26 @@ def _next_page(link, origin, kind, collection):
     if len(names & {"$skip", "$skiptoken"}) != 1:
         raise ValueError
     return collection + "?" + query
+
+
+def _decode(raw):
+    """Use the same strict JSON checks for tray and independent controllers."""
+    def unique(pairs):
+        data = dict(pairs)
+        if len(data) != len(pairs):
+            raise ValueError
+        return data
+
+    def number(value):
+        result = float(value)
+        if not math.isfinite(result):
+            raise ValueError
+        return result
+
+    doc = json.loads(raw, object_pairs_hook=unique, parse_constant=number, parse_float=number)
+    if not isinstance(doc, dict) or "error" in doc:
+        raise ValueError
+    return doc
 
 
 def _safe_fields(doc, secrets):
@@ -179,7 +200,7 @@ def _walk(rows, url, user, password, ca_file, end):
         if conn.sock is not None:
             conn.sock.settimeout(conn.timeout)
 
-    def get(path):
+    def get(path, kind, leaf):
         nonlocal requests, total_bytes
         if requests >= MAX_REQUESTS:
             raise _Stop("达到单机请求上限")
@@ -207,9 +228,11 @@ def _walk(rows, url, user, password, ca_file, end):
                 raw.extend(chunk)
             if len(raw) > MAX_BYTES:
                 raise _Unavailable("响应超过 256 KiB")
-            doc = json.loads(raw)
-            if not isinstance(doc, dict):
-                raise _Unavailable("响应格式不符")
+            if getattr(response, "length", None) not in (None, 0):
+                raise _Unavailable("未读到完整的响应")
+            doc = _decode(raw)
+            if "@odata.id" in doc and _path(doc, origin, kind, leaf) != path.partition("?")[0]:
+                raise _Unavailable("响应资源与请求路径不符")
             return doc
         finally:
             response.close()
@@ -234,7 +257,7 @@ def _walk(rows, url, user, password, ca_file, end):
         scheduled.add(path)
         pending.append((kind, path, leaf))
 
-    def enqueue(kind, ref, local=None):
+    def enqueue(kind, ref, local=None, base=None):
         refs = ref if isinstance(ref, list) else [ref]
         if len(refs) > LIMITS[kind]:
             cap(kind)
@@ -244,6 +267,9 @@ def _walk(rows, url, user, password, ca_file, end):
         for entry in refs[:LIMITS[kind]]:
             try:
                 path = _path(entry, origin, kind, leaf)
+                if base and path.rpartition("/")[0] != base:
+                    gap(kind, "资源链接不属于当前设备清单")
+                    continue
                 if path in local:
                     gap(kind, "资源链接重复，数量无法确认")
                     continue
@@ -264,7 +290,7 @@ def _walk(rows, url, user, password, ca_file, end):
                 gap(kind, "分页清单总数无效或发生变化")
         local = page_members[base]
         before = len(local)
-        enqueue(kind, members, local)
+        enqueue(kind, members, local, base)
         link = doc.get("Members@odata.nextLink", doc.get("@odata.nextLink"))
         if link is not None:
             try:
@@ -290,7 +316,7 @@ def _walk(rows, url, user, password, ca_file, end):
         while pending:
             kind, path, leaf = pending.popleft()
             try:
-                doc = get(path)
+                doc = get(path, kind, leaf)
             except _HttpSkip as exc:
                 conn.close()
                 details = {"http_status": exc.status, "resource": kind}
@@ -312,7 +338,7 @@ def _walk(rows, url, user, password, ca_file, end):
                 continue
             except (_Unavailable, ValueError, RecursionError) as exc:
                 conn.close()
-                gap(kind, str(exc) if isinstance(exc, _Unavailable) else "无效 JSON")
+                gap(kind, str(exc) if isinstance(exc, _Unavailable) else "响应 JSON 或资源标识无效")
                 continue
             if not leaf:
                 collection(kind, path, doc)

@@ -97,14 +97,25 @@ def device_gaps() -> "list[str]":
     return [*_cuda_gaps(), *_rdma_gaps()]
 
 
+def _restricted(path):
+    # stat can fail on a protected parent before we reach the file itself.
+    try:
+        path.stat()
+    except PermissionError:
+        return True
+    except OSError:
+        return False
+    return not os.access(path, os.R_OK)
+
+
 def _required():
     """Concrete command lines for restricted files and devices. Never open a disk here."""
     for name in ("product_serial", "board_serial", "chassis_serial"):
         path = _SYS / "dmi/id" / name
-        if path.exists() and not os.access(path, os.R_OK):
+        if _restricted(path):
             yield ["/usr/bin/cat", str(path)]
     nodes = Path("/etc/nvidia-imex/nodes_config.cfg")
-    if nodes.exists() and not os.access(nodes, os.R_OK):
+    if _restricted(nodes):
         yield ["/usr/bin/cat", str(nodes)]
     if _attribute(_PROC / "sys/kernel/dmesg_restrict") == "1":
         yield ["/usr/bin/dmesg", "--color=never"]
@@ -138,11 +149,15 @@ def check(secret=b""):
     def run(argv, flags, credential=b""):
         options = dict(input=credential + b"\n") if credential else dict(stdin=subprocess.DEVNULL)
         args = ["-S", "-p", ""] if credential else ["-n"]
-        return subprocess.run(["/usr/bin/sudo", *args, *flags, "--", *argv],
+        # -k together with a command or -v ignores prior tickets without
+        # invalidating or refreshing them. The collector uses a new SSH session.
+        command = ["--", *argv] if argv else []
+        return subprocess.run(["/usr/bin/sudo", *args, "-k", *flags, *command],
                               stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
                               timeout=min(4, max(0, end - time.monotonic())),
                               env={"PATH": "/usr/sbin:/usr/bin:/sbin:/bin", "LC_ALL": "C"}, **options)
 
+    listed = False
     for argv in _required():
         # Perform an actual protected serial read, discarding output on this host.
         # Use sudo -l for the other commands. Do not open disks or poll sensors.
@@ -168,4 +183,22 @@ def check(secret=b""):
                 break
         else:
             result["checked"] += 1
+            listed |= bool(flags)
+    else:
+        # sudoers listpw=any may allow a password-free rule lookup while the
+        # actual device command still needs authentication. Never run it here.
+        if listed and not result["authenticated"]:
+            try:
+                proc = run([], ["-v"])
+                if proc.returncode and b"password is required" in proc.stderr:
+                    result["mixed"] = True
+                    if not secret:
+                        result["password"] = True
+                        return result
+                    proc = run([], ["-v"], secret)
+                    result["authenticated"] = not proc.returncode
+                if proc.returncode:
+                    gaps.append("无法确认 sudo 混合授权，请核对密码和受限命令的规则")
+            except (OSError, subprocess.TimeoutExpired):
+                gaps.append("sudo 认证核对未完成，请检查授权和认证服务")
     return result

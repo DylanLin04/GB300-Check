@@ -32,6 +32,9 @@ class RackDeployment(unittest.TestCase):
         self.profiles = {host: profile(i) for i, host in enumerate(self.hosts, 1)}
         self.local = self.root / "boot"
         self.local.write_text(profile(1)["boot"])
+        boot_file = patch.object(deploy, "_BOOT", self.local)
+        boot_file.start()
+        self.addCleanup(boot_file.stop)
         self.checks = self.root / "offline_bundle" / "SHA256SUMS"
         self.deb = self.checks.parent / "apt_arm64" / "libnccl2_2.3-1+cuda13.5_arm64.deb"
         self.deb.parent.mkdir(parents=True)
@@ -53,6 +56,25 @@ class RackDeployment(unittest.TestCase):
         self.assertIn("权限预检无已知缺项 18/18", log)
         self.assertNotIn("root", log)
         self.assertNotIn("可继续只读清点", log)
+
+    def test_invalid_or_ambiguous_addresses_rejected_before_ssh(self):
+        for last in ("10.0.0.999", "10.0.01.2", "0.0.0.0", "224.0.0.1", "tray..rack",
+                     "tray-.rack", "tray.-rack", "a" * 64, "TRAY01.", "192.0.2.18."):
+            with self.subTest(last=last), self.assertRaises(ValueError):
+                deploy.hosts_from("\n".join([*self.hosts[:-1], last]))
+        hosts = [*self.hosts[:-2], "tray-17.rack.", "10.1.0.18"]
+        self.assertEqual(deploy.hosts_from("\n".join(hosts)), hosts)
+
+    def test_precheck_flags_aliases_bad_boot_and_wrong_t01(self):
+        self.profiles["tray18"]["boot"] = self.profiles["tray02"]["boot"]
+        self.profiles["tray07"]["boot"] = ""
+        self.local.write_text(profile(99)["boot"])
+        with patch.object(deploy.subprocess, "run", self.ssh), redirect_stdout(self.terminal):
+            self.assertEqual(deploy.check_tools(self.hosts), 1)
+        log = self.terminal.getvalue()
+        for message in ("T02、T18 启动标识重复", "T07 无法确认托盘启动标识", "T01 无法确认首行地址"):
+            self.assertIn(message, log)
+        self.assertFalse(self.calls)
 
     def ssh(self, cmd, **kwargs):
         self.assertEqual(cmd[0], "ssh")

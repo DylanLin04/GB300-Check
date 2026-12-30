@@ -418,6 +418,20 @@ class TestReport(unittest.TestCase):
         self.assertIn("03_power", md)
         self.assertIn("NOT_RUN", md)
 
+    def test_scope_note_does_not_invalidate_inventory_or_hide_a_real_skip(self):
+        rows = [row("T01", "host", "system"), row("T01", "function", "主动检查", "SKIP")]
+        doc = dict(session(), rows=rows, active=False, modules=["00_env"])
+        overview = next(report._module_overview(doc, "batch", {}))
+        self.assertEqual(overview[2:4], ("PASS", "1 / 0 / 0 / 0 / 0"))
+        dest = self.path / "00_env_inventory_20261230_120000"
+        dest.mkdir(parents=True)
+        evidence._module_report(dest, "00_env", doc, rows)
+        data = json.loads((dest / "run_data.json").read_text())
+        self.assertEqual((data["status"], data["trays"]["T01"]), ("PASS", "PASS"))
+        self.assertEqual(data["results"], rows)
+        self.assertEqual(report.module_status(rows, doc=dict(doc, active=True)), "INCOMPLETE")
+        self.assertEqual(report.module_status([rows[1]], doc=doc), "NOT_RUN")
+
     def test_module_status(self):
         self.assertEqual(report.module_status([]), "NOT_RUN")
         checks = [row("T01", "software", "nvcc", "SKIP"), row("T01", "host", "system")]

@@ -81,10 +81,11 @@ class MissingCapability(Unavailable):
 def _check(rc, fn, args):
     if rc:
         msg = f"{fn.__name__} 返回 {rc}"
+        if rc == 800 and fn.__name__.startswith("cu"):
+            scope = "matrix" if fn.__name__ in MATRIX else "cuda"
+            raise MissingCapability(scope, "permission", f"权限不足，{msg}")
         if fn.__name__ in ("cuInit", "cuModuleLoadData"):
             scope = "cuda" if fn.__name__ == "cuInit" else "matrix"
-            if rc == 800:
-                raise MissingCapability(scope, "permission", f"权限不足，{msg}")
             if (rc == 801 or (scope == "cuda" and rc in (34, 35, 803, 804))
                     or (scope == "matrix" and rc in (209, 218, 221, 222))):
                 raise MissingCapability(scope, "unsupported", f"当前 CUDA 环境不支持该操作，{msg}")

@@ -6,6 +6,7 @@ import ipaddress
 import json
 import re
 from collections import Counter
+from pathlib import Path
 
 
 def _number(raw):
@@ -138,13 +139,27 @@ def _storage(ctx):
 
 
 def _pci_identity(ctx, path):
-    # On some kernels the link points to an auxiliary mlx5 device.
-    for name in (path + "/uevent", path + "/../uevent"):
-        fields = dict(line.split("=", 1) for line in _get(ctx, name).splitlines() if "=" in line)
-        addr = fields.get("PCI_SLOT_NAME", "").lower()
-        if re.fullmatch(r"[0-9a-f]{4}:[0-9a-f]{2}:[0-9a-f]{2}\.[0-7]", addr):
-            return addr, fields.get("PCI_ID", "").lower()
-    return "", ""
+    bdf = r"[0-9a-f]{4}:[0-9a-f]{2}:[0-9a-f]{2}\.[0-7]"
+
+    def identity(device):
+        fields = dict(line.split("=", 1) for line in _get(ctx, device + "/uevent").splitlines() if "=" in line)
+        return fields.get("PCI_SLOT_NAME", "").lower(), fields.get("PCI_ID", "").lower()
+
+    addr, pci_id = identity(path)
+    if re.fullmatch(bdf, addr):
+        return addr, pci_id
+    # Some kernels link to an auxiliary mlx5 device. Only use its direct
+    # PCI parent, never the upstream bridge or an unchecked path with "..".
+    try:
+        child = Path(path).resolve(strict=True)
+    except (OSError, RuntimeError):
+        return "", ""
+    parent = child.parent.name.lower()
+    if (not child.is_relative_to("/sys/devices") or re.fullmatch(bdf, child.name.lower())
+            or not re.fullmatch(bdf, parent)):
+        return "", ""
+    addr, pci_id = identity("/sys/bus/pci/devices/" + parent)
+    return (addr, pci_id) if addr == parent else ("", "")
 
 
 def _role(text):
@@ -187,7 +202,7 @@ def _ethernet_fec(ctx, dev, port, iface, logs):
     status = "unavailable"
     for tag, options, pattern in (
             ("stat", ["-S"], r"(?:rx_uncorrectable_blocks_phy|rx_fec_uncorrectable_blocks)"),
-            ("fec", ["-I", "--show-fec"], "Uncorrectable blocks")):
+            ("fec", ["-I", "--show-fec"], r"uncorrectable[ _]blocks")):
         key = f"io_{tag}_{dev}_{port}"
         rc, raw = ctx.cmd(key, ["ethtool", *options, iface], seconds=3)
         logs.append(key)

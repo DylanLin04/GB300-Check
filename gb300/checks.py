@@ -154,6 +154,13 @@ def _fabric(card):
     return "PASS", "Fabric 注册完成", d
 
 
+def _gpu_uuid(value):
+    if re.fullmatch(r"GPU-[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}", value or ""):
+        identifier = uuid.UUID(value[4:])
+        if identifier.int:
+            return "GPU-" + str(identifier)
+
+
 def _inventory(ctx):
     rc, raw = ctx.cmd("gpu_list", ["nvidia-smi", "--query-gpu=" + QUERY, "--format=csv,noheader,nounits"], seconds=5)
     xml_rc, xml = ctx.cmd("gpu_xml", ["nvidia-smi", "-q", "-x"], seconds=5)
@@ -165,10 +172,12 @@ def _inventory(ctx):
     cards = defaultdict(list)
     if root is not None:
         for item in root.findall("./gpu"):
-            cards[_get(item, "uuid")].append(item)
+            cards[_gpu_uuid(_get(item, "uuid"))].append(item)
     lines = [r for r in csv.reader(raw.splitlines(), skipinitialspace=True) if r] if not rc else []
     valid_lines = [r for r in lines if len(r) == len(FIELDS) and re.fullmatch(r"\d{1,3}", r[0])]
     rows = [dict(zip(FIELDS, map(_text, r))) for r in valid_lines]
+    for row in rows:
+        row["uuid"] = _gpu_uuid(row["uuid"])
     ids = Counter(int(r["index"]) for r in rows)
     uids = Counter(r["uuid"] for r in rows)
     if rc or len(lines) != len(rows) or not rows:
@@ -176,11 +185,9 @@ def _inventory(ctx):
     elif set(ids) != GPU_IDS or len(rows) != 4:
         state, note = "FAIL", "每台应有 GPU0 到 GPU3 各一张"
     elif None in uids or any(not r["bdf"] for r in rows):
-        state, note = "UNKNOWN", "GPU UUID 或 PCI 地址缺失"
+        state, note = "UNKNOWN", "GPU UUID 无效或 PCI 地址缺失"
     elif len(uids) != 4 or len({r["bdf"] for r in rows}) != 4:
         state, note = "FAIL", "期望 4 张独立 GPU，核对编号、UUID 和 PCI 地址"
-    elif not all(re.fullmatch(r"GPU-[a-fA-F0-9]{8}(?:-[a-fA-F0-9]{4}){3}-[a-fA-F0-9]{12}", key or "") for key in uids):
-        state, note = "UNKNOWN", "GPU UUID 无效"
     elif set(cards) != set(uids) or any(len(v) != 1 for v in cards.values()):
         state, note = "UNKNOWN", "GPU XML 缺失或 UUID 无法逐卡对应"
     elif len({(r["driver"], r["vbios"]) for r in rows}) > 1:

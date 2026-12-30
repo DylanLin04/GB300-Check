@@ -102,6 +102,33 @@ class Switches(unittest.TestCase):
             self.tray(Links={"Switches": items})
             self.assertEqual([r["status"] for r in self.run_probe()[1:]], ["UNKNOWN"] * 2)
 
+    def test_ambiguous_slots_preserve_confirmed_asic_alarms(self):
+        critical = chip(3)
+        critical["Status"]["Health"] = "Critical"
+        for items in ([chip(1), chip(2), critical], [chip(1), dict(critical, Id="1")],
+                      [chip(1), dict(chip(1), PowerState="Off")]):
+            with self.subTest(items=items):
+                self.tray(Links={"Switches": items})
+                rows = self.run_probe()
+                self.assertEqual([r["status"] for r in rows], ["FAIL", "UNKNOWN", "UNKNOWN"])
+                self.assertIn("槽位归属待核实", rows[0]["summary"])
+                alarm, = rows[0]["details"]["asic_alarms"]
+                self.assertEqual(alarm["source"], items[-1]["@odata.id"])
+        self.tray()
+        self.fabric(chip(1), dict(critical, Id="1"))
+        rows = self.run_probe()
+        self.assertEqual([r["status"] for r in rows], ["FAIL", "UNKNOWN", "UNKNOWN"])
+        self.assertEqual(rows[0]["details"]["asic_alarms"][0]["health"], "Critical")
+
+    def test_shared_fabric_does_not_attribute_other_or_unlinked_faults_to_tray(self):
+        self.tray()
+        other = dict(chip(3, TRAY+"2"), PowerState="Off")
+        foreign = dict(chip(4, "https://other.invalid"+TRAY), PowerState="Off")
+        self.fabric(chip(1), chip(2), other, foreign)
+        self.assertEqual([r["status"] for r in self.run_probe()], ["PASS"] * 3)
+        del other["Links"]
+        self.assertEqual([r["status"] for r in self.run_probe()], ["PASS", "UNKNOWN", "UNKNOWN"])
+
     def test_no_chip_records(self):
         self.tray()
         self.assertEqual([r["status"] for r in self.run_probe()], ["PASS", "SKIP", "SKIP"])
@@ -158,6 +185,18 @@ class Switches(unittest.TestCase):
         self.assertEqual(self.run_probe("BF18")[0]["status"], "PASS")
         card["Status"]["Health"] = "Critical"
         self.assertEqual(self.run_probe("BF18")[0]["status"], "FAIL")
+
+    def test_linked_card_failure_is_visible_even_with_complete_system_identity(self):
+        dpu, card = self.setup_dpu()
+        dpu.update(Model="BlueField-3", SerialNumber="C01")
+        del self.docs[CARD]
+        row, = self.run_probe("BF01")
+        self.assertEqual(row["status"], "UNKNOWN")
+        self.assertIn("不支持 GET", row["summary"])
+        self.assertEqual(row["details"]["serial"], "C01")
+        self.assertEqual(row["details"]["arm"], "OsIsRunning")
+        dpu["Status"]["Health"] = "Critical"
+        self.assertEqual(self.run_probe("BF01")[0]["status"], "FAIL")
 
     def test_dpu_boot_and_power(self):
         dpu, card = self.setup_dpu()

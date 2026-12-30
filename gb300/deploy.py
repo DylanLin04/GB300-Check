@@ -3,6 +3,7 @@ from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 import getpass
 import hashlib
+import ipaddress
 import json
 from pathlib import Path
 import re
@@ -24,11 +25,24 @@ SSH = ["ssh", "-T", "-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=yes",
 def hosts_from(text):
     # Keep the physical order of trays T01 through T18.
     hosts = [s.strip() for s in text.splitlines() if s.strip() and not s.lstrip().startswith("#")]
-    if len(hosts) != 18 or len(set(h.lower() for h in hosts)) != 18:
+    if len(hosts) != 18 or len({h.lower().removesuffix(".") for h in hosts}) != 18:
         raise ValueError("需要 T01 至 T18 共 18 个不同地址")
-    if any(not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9.-]{0,252}", h)
-           or h.startswith("192.0.2.") for h in hosts):
-        raise ValueError("请替换示例，使用管理 IPv4 或主机名，每行一个")
+    for slot, host in enumerate(hosts, 1):
+        name = host.removesuffix(".")
+        if re.fullmatch(r"[0-9.]+", host):
+            try:
+                address = ipaddress.IPv4Address(host)
+                valid = (str(address) == host and not host.startswith("192.0.2.")
+                         and not address.is_multicast and not address.is_unspecified
+                         and host != "255.255.255.255")
+            except ValueError:
+                valid = False
+        else:
+            valid = len(name) <= 253 and all(
+                re.fullmatch(r"[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?", label)
+                for label in name.split("."))
+        if not valid:
+            raise ValueError(f"T{slot:02d} 请替换示例或无效地址，使用管理 IPv4 或主机名，每行一个")
     return hosts
 
 
@@ -190,7 +204,7 @@ def _probe(host):
             return {}, "主机环境信息格式异常"
         profile["missing"] = missing
         return profile, ""
-    except (subprocess.SubprocessError, OSError, ValueError, TypeError):
+    except (subprocess.SubprocessError, OSError, ValueError, TypeError, RecursionError):
         return {}, "连接、解释器或工具检查失败"
 
 
@@ -300,14 +314,15 @@ def authorize(hosts, *, omit=(), local=False):
             if row["password"]:
                 groups.setdefault(row["user"], []).append(i)
         for user, group in groups.items():
-            print("以下托盘需要 sudo 密码，请先核对账号和地址。")
+            print("以下托盘需要核对 sudo 密码，请先核对账号和地址。")
             for i in group:
-                print(f"  T{i+1:02d} {user}@{hosts[i]}", flush=True)
+                note = "（可列出规则，执行命令可能仍需密码）" if results[i].get("mixed") else ""
+                print(f"  T{i+1:02d} {user}@{hosts[i]}{note}", flush=True)
             if not interactive:
                 continue
-            def verified(i, row, secret):
+            def verified(i, row, secret, expected_user=user):
                 results[i] = row
-                if row.get("authenticated") is True and row["user"] == user:
+                if row.get("authenticated") is True and row["user"] == expected_user:
                     secrets[hosts[i]] = secret
                     return True
                 if not row["gaps"]:
@@ -330,7 +345,7 @@ def authorize(hosts, *, omit=(), local=False):
             if not verified(first, probe(hosts[first], secret), secret):
                 print(f"T{first+1:02d} 未确认授权，未向其余托盘发送密码。")
                 continue
-            checks = pool.map(lambda i: probe(hosts[i], secret), group[1:])
+            checks = pool.map(lambda i, password=secret: probe(hosts[i], password), group[1:])
             for i, row in zip(group[1:], checks):
                 verified(i, row, secret)
     good = 0
@@ -349,8 +364,29 @@ def authorize(hosts, *, omit=(), local=False):
 def check_tools(hosts):
     """Probe all hosts. Missing optional tools and libraries affect only their own checks."""
     results = _profiles(hosts)
+    # Different SSH names may resolve to the same tray. Detect this before
+    # presenting a fully ready rack, using the same identity as collection.
+    if len(hosts) == 18:
+        boot_ids = [p.get("boot") for p, _ in results]
+        try:
+            own = _BOOT.read_text(encoding="ascii").strip()
+        except (OSError, UnicodeError):
+            own = ""
+        for i, ((profile, probe_error), boot) in enumerate(zip(results, boot_ids)):
+            if probe_error:
+                continue
+            error = ""
+            if not isinstance(boot, str) or not _BOOT_RE.fullmatch(boot):
+                error = "无法确认托盘启动标识，请核对该台系统与读取权限"
+            elif boot_ids.count(boot) > 1:
+                slots = "、".join(f"T{k:02d}" for k, value in enumerate(boot_ids, 1) if value == boot)
+                error = f"{slots} 启动标识重复，请核对 SSH 地址是否指向同一台托盘"
+            elif i == 0 and boot != own:
+                error = "无法确认首行地址对应 T01 本机，请在 T01 核对启动标识和地址顺序"
+            if error:
+                results[i] = profile, error
     for i, (profile, error) in enumerate(results, 1):
-        print(f"T{i:02d}", error or _describe(profile))
+        print(f"T{i:02d}", "，".join(x for x in (error, _describe(profile) if profile else "") if x))
     ready = sum(not err for _, err in results)
     complete = sum(not err and not p["missing"] for p, err in results)
     platform = sum(not err and not _platform_gap(p) for p, err in results)
@@ -360,9 +396,12 @@ def check_tools(hosts):
     print(f"Ubuntu 24.04 ARM64 和 64 KiB 页符合要求 {platform}/{n}，找到 CUDA 和 NCCL 运行库 {libraries}/{n}")
     if min(complete, platform, libraries) < n:
         _preparation(results)
-        print("可用 --start 继续检查。未执行的项目和原因见补测清单。")
+        if ready < n:
+            print("请先核对 SSH、托盘地址和启动标识，修正后重新预检。")
+        else:
+            print("可用 --start 继续检查。未执行的项目和原因见补测清单。")
     _, authorized = authorize(hosts)
-    return 0 if authorized and ready == n and all("arch" not in p or not _platform_gap(p) for p, _ in results) else 1
+    return 0 if authorized and ready == platform == n else 1
 
 
 def _stage(root, stream):

@@ -138,8 +138,7 @@ def _bluefield(client, label):
             d.update(state=c["state"], health=c["health"], rollup=c["rollup"], status_source="Card1")
     elif card_problem:
         d["card_query"] = card_problem
-        if not (d["model"] and d["serial"]):
-            missing = card_problem
+        missing = "未能核对关联主卡，" + card_problem
     if re.search(r"bluefield[ -]?[124-9]\b", d["model"], re.I):
         fault = "主卡型号与 BlueField-3 不符"
     if d["arm"] in ("OsCrashDumpInProgress", "OsCrashDumpIsComplete",
@@ -200,11 +199,14 @@ def _oob(client, label):
     return _row(label, "带外交换机", _details(doc))
 
 
-def _parents(doc):
+def _parents(client, doc):
     links = _link(doc, "Chassis")
     if not links:
         return set()
-    return {_source(_obj(entry)) for entry in (links if isinstance(links, list) else [links])}
+    try:
+        return {client._ref(_obj(entry).get("@odata.id")) for entry in (links if isinstance(links, list) else [links])}
+    except ReadError:
+        return {""}  # A foreign or malformed reverse link cannot establish ownership.
 
 
 def _chips(client, tray):
@@ -248,24 +250,32 @@ def _nvlink(client, label):
         resources, scoped = _chips(client, tray)
     except ReadError as exc:
         resources, error = exc.partial, exc
-    chips = []
+    chips, alarms = [], []
     for resource in resources:
-        parents = _parents(resource)
+        parents = _parents(client, resource)
         if not _switch(resource, "NVLink") or (parents and parents != {target}):
             continue
         if not parents and not scoped and client.path != ROOT:
             continue
-        chips.append(_details(resource))
+        details = _details(resource)
+        chips.append(details)
+        if ((scoped or parents == {target})
+                and (details["power_state"] == "Off" or {details["health"], details["rollup"]} & {"Critical", "Error"})):
+            alarms.append({k: details[k] for k in ("id", "source", "health", "rollup", "power_state")})
     if not chips and not _nv(tray):
         raise error or ReadError("无法确认目标是 NVSwitch 交换托盘", "prerequisite")
     d["asic_count"] = len(chips)
-    rows = [_row(label, "NVSwitch 交换托盘", d)]
     chips.sort(key=lambda x: x["id"])
     repeated = False
     for key in ("id", "source"):
         values = [item[key] for item in chips if item[key]]
         if len(values) != len(set(values)):
             repeated = True
+    fault = ""
+    if alarms and (len(chips) > 2 or repeated):
+        d["asic_alarms"] = alarms
+        fault = "关联 ASIC 报告严重告警或电源关闭，槽位归属待核实"
+    rows = [_row(label, "NVSwitch 交换托盘", d, fault=fault)]
     for i in range(2):
         device = f"{label}/{i+1}"
         if len(chips) > 2 or repeated:

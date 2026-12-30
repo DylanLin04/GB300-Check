@@ -134,6 +134,18 @@ class ReadOnly(unittest.TestCase):
                 self.assertEqual(error.exception.partial, [first])
                 self.assertEqual(len(self.calls), 1)
 
+    def test_duplicate_status_is_partial_evidence_without_repeat_get(self):
+        first = dict(link(PATH + "/1"), Id="1", Status={"Health": "OK"})
+        for second in (dict(link(PATH + "/2"), Id="1", Status={"Health": "Critical"}),
+                       dict(link(PATH + "/1"), Id="2", PowerState="Off")):
+            with self.subTest(second=second):
+                self.calls.clear()
+                self.replies[PATH] = {"Members": [first, second]}
+                with self.assertRaisesRegex(ro.ReadError, "重复") as error:
+                    self.client.members(PATH)
+                self.assertEqual(error.exception.partial, [first, second])
+                self.assertEqual(len(self.calls), 1)
+
     def test_partial_collection_skips_failed_request_and_keeps_readable_siblings(self):
         self.replies[PATH] = {"Members": [link(PATH + "/" + str(i)) for i in range(4)]}
         self.replies[PATH + "/0"] = {"Id": 0}

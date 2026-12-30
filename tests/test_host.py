@@ -6,7 +6,7 @@ import unittest
 from unittest.mock import patch
 
 from gb300 import extras as host
-from gb300 import worker
+from gb300 import preflight, worker
 
 
 class Context:
@@ -99,6 +99,80 @@ Processor Information
         self.assertNotIn(("memory", "DMI-0x0028"), ctx.records)
         self.assertEqual(ctx.state("cpu", "DMI-0x0009"), "FAIL")
         self.assertEqual(ctx.state("host", "system"), "UNKNOWN")
+        self.assertEqual(ctx.records["host", "system"][1]["product_serial"], "Unknown")
+        self.assertEqual(ctx.records["host", "system"][1]["serial"], "")
+
+    def test_partial_sdr_does_not_hide_hot_processor(self):
+        rack = worker.Context("rack", "", [])
+        rack.add("rack", "T01", "PASS", "ok")
+        for name in ("托盘启动标识", "计算托盘序列号"):
+            rack.add("rack", name, "PASS", "ok", {"duplicates": []})
+        for temp, expected, blocked in ((48, "UNKNOWN", False), (75, "UNKNOWN", True), (96, "FAIL", True)):
+            with self.subTest(temp=temp):
+                ctx = worker.Context("T01", "host", [])
+                ctx.add("host", "boot_id", "PASS", "ok", {"boot": "id-01"})
+                ctx.add("cpu", "temperature", "PASS", "ok", {"temperature_c": 45})
+                raw = f"CPU0 Temp | 10h | ok | 3.1 | {temp} degrees C\nGPU | 11h | ns | 3.2 | No Reading"
+                with patch.object(ctx, "cmd", return_value=(0, raw)):
+                    host._sdr(ctx)
+                self.assertEqual(ctx.rows[-1]["status"], expected)
+                self.assertEqual(bool(preflight.tray_reason(rack, ctx.finish())), blocked)
+
+    def test_sdr_checks_gpu_and_hbm_without_confusing_board_channels(self):
+        rack = worker.Context("rack", "", [])
+        rack.add("rack", "T01", "PASS", "ok")
+        for name in ("托盘启动标识", "计算托盘序列号"):
+            rack.add("rack", name, "PASS", "ok", {"duplicates": []})
+        for key, state, temp, kind, expected, blocked in (
+            ("GPU0 Temp", "ok", 98, "gpu", "FAIL", True),
+            ("GPU_1_DIE_TEMP", "ok", 65, "gpu", "PASS", True),
+            ("GPU1 Temp", "ns", 75, "gpu", "UNKNOWN", True),
+            ("GPU1_HBM0_TEMP", "ok", 75, "hbm", "PASS", True),
+            ("HBM0 Temp", "ok", 95, "hbm", "FAIL", True),
+            ("GPU0 HBM Temp", "ok", 74, "hbm", "PASS", False),
+            ("GPU1 Temp", "ok", 64, "gpu", "PASS", False),
+            ("GPU0 Temp", "ok", 0, None, "UNKNOWN", False),
+            ("GPU1 VRM Temp", "ok", 100, None, "PASS", False),
+            ("GPU1 Margin", "ok", 100, None, "PASS", False),
+            ("HBM0 Temp Limit", "ok", 100, None, "PASS", False),
+        ):
+            with self.subTest(key=key, state=state, temp=temp):
+                ctx = worker.Context("T01", "host", [])
+                ctx.add("host", "boot_id", "PASS", "ok", {"boot": "id-01"})
+                ctx.add("cpu", "temperature", "PASS", "ok", {"temperature_c": 45})
+                ctx.add("gpu", "GPU0", "PASS", "ok", {"temperature_c": 44, "hbm_temperature_c": 45})
+                raw = f"CPU0 Temp | 10h | ok | 3.1 | 48 degrees C\n{key} | 11h | {state} | 3.2 | {temp} degrees C"
+                with patch.object(ctx, "cmd", return_value=(0, raw)):
+                    readings = host._sdr(ctx)
+                sdr = ctx.rows[-1]
+                self.assertEqual(sdr["status"], expected)
+                self.assertEqual(sdr["details"]["max_cpu_temperature_c"], 48)
+                self.assertEqual(sdr["details"]["max_gpu_temperature_c"], temp if kind == "gpu" else None)
+                self.assertEqual(sdr["details"]["max_hbm_temperature_c"], temp if kind == "hbm" else None)
+                self.assertEqual(readings, {"SDR 10h CPU0 Temp": 48} if expected == "PASS" else {})
+                self.assertEqual(bool(preflight.tray_reason(rack, ctx.finish())), blocked)
+
+    def test_sel_distinguishes_alarm_presence_and_partial_reads(self):
+        for event, error, expected, count in (
+            ("Power Supply AC lost | Asserted", "", "WARN", 1),
+            ("Power Supply AC lost | Deasserted", "", "PASS", 0),
+            ("Presence detected | Asserted", "", "PASS", 0),
+            ("Presence detected, No failure detected | Asserted", "", "PASS", 0),
+            ("Upper Critical going high | Asserted", "", "WARN", 1),
+            ("Uncorrectable ECC | Asserted", "", "WARN", 1),
+            ("Presence detected | Asserted", "Get SEL Entry command failed", "UNKNOWN", 0),
+            ("Power Supply AC lost | Asserted", "Get SEL Entry command failed", "UNKNOWN", 1),
+            ("Presence detected | Asserted\nFailed to read next entry", "", "UNKNOWN", 0),
+        ):
+            with self.subTest(event=event, error=error):
+                ctx = Context()
+                ctx.raw = {"host_sel": {"stderr": error}}
+                ctx.commands["host_sel"] = (0, "1 | 01/01/2026 | 10:00:00 | Power Supply #0x32 | " + event)
+                host._bmc(ctx)
+                state, details = ctx.records["bmc", "SEL"]
+                self.assertEqual(state, expected)
+                self.assertEqual(len(details["flagged"]), count)
+                self.assertEqual(details["read_error"], expected == "UNKNOWN")
 
     def test_bmc_sdr_and_sel(self):
         for code, expected in (("cr", "FAIL"), ("ns", "UNKNOWN"), ("ok", "PASS")):
@@ -177,7 +251,7 @@ CPU Event | 19h | ns | 3.1 | Event-Only"""
             (1, b"SEL has no entries\n", "UNKNOWN"),
         ):
             with self.subTest(rc=rc, message=message):
-                def run(argv, **kwargs):
+                def run(argv, rc=rc, message=message, **kwargs):
                     if argv[1] == "sel":
                         return subprocess.CompletedProcess(argv, rc, b"", message)
                     if argv[1] == "sdr":

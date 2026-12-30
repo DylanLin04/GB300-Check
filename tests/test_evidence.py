@@ -2,6 +2,7 @@
 from contextlib import redirect_stdout
 import io
 import json
+from pathlib import Path
 import subprocess
 import unittest
 from unittest.mock import patch
@@ -95,7 +96,31 @@ class ReadOnlySudoTest(unittest.TestCase):
             self.ctx.cmd("late", ["ipmitool", "mc", "info"], seconds=0)
             self.assertEqual(run.call_count, 2)
 
-    def test_only_three_dmi_files_can_retry_and_denials_stay_visible(self):
+    def test_auxiliary_network_device_retries_only_verified_pci_attribute(self):
+        parent = "/sys/bus/pci/devices/0000:31:00.0/uevent"
+        child = Path("/sys/devices/pci0000:30/0000:31:00.0/mlx5_core.rdma.0")
+        event = b"PCI_ID=15B3:1023\nPCI_SLOT_NAME=0000:31:00.0\n"
+        for network in ("infiniband/mlx5_0", "net/net0"):
+            path = f"/sys/class/{network}/device"
+            with self.subTest(network=network), patch.object(Path, "resolve", return_value=child), \
+                    patch("builtins.open", side_effect=[io.StringIO("DRIVER=mlx5_core.rdma"),
+                                                       PermissionError(13, "Permission denied")]), \
+                    patch.object(worker.subprocess, "run", return_value=subprocess.CompletedProcess(
+                        [], 0, event, b"")) as retry:
+                self.assertEqual(disks._pci_identity(self.ctx, path), ("0000:31:00.0", "15b3:1023"))
+                retry.assert_called_once()
+                self.assertEqual(retry.call_args.args[0], ["/usr/bin/sudo", "-n", "--", "/usr/bin/cat", parent])
+                self.assertEqual(self.ctx.raw["sysfs"][parent]["first_attempt"]["errno"], 13)
+                self.assertFalse(worker._approved(["/usr/bin/cat", path + "/../uevent"]))
+        for resolved in (child.parent / "0000:32:00.0", Path("/tmp/0000:31:00.0/aux"), Path("/sys/devices/other/aux")):
+            with patch.object(Path, "resolve", return_value=resolved), patch.object(self.ctx, "read", return_value="") as read:
+                self.assertEqual(disks._pci_identity(self.ctx, path), ("", ""))
+                read.assert_called_once_with(path + "/uevent")
+        with patch.object(Path, "resolve", return_value=child), patch.object(self.ctx, "read", side_effect=[
+                "", "PCI_SLOT_NAME=0000:32:00.0"]):
+            self.assertEqual(disks._pci_identity(self.ctx, path), ("", ""))
+
+    def test_dmi_serials_can_retry_and_denials_stay_visible(self):
         with patch("builtins.open", side_effect=PermissionError(13, "Permission denied")), \
                 patch.object(worker.subprocess, "run", return_value=self.success) as run:
             for name in ("product_serial", "chassis_serial", "board_serial"):
@@ -115,15 +140,19 @@ class ReadOnlySudoTest(unittest.TestCase):
 
 class TransportTest(unittest.TestCase):
     def test_tool_gaps_do_not_block_read_only_precheck(self):
+        from tests.test_deploy import profile
         hosts = [f"tray{i:02}" for i in range(1, 19)]
         def fake(argv, **kwargs):
             if kwargs["timeout"] == 18:
                 return subprocess.CompletedProcess(argv, 0, b'{"user":"u","gaps":[],"password":false,"checked":1}', b"")
             missing = ["nvme", "ipmitool"] if argv[-2] == "tray01" else []
-            return subprocess.CompletedProcess(argv, 0, json.dumps([[3, 9], missing]).encode(), b"")
+            data = profile(hosts.index(argv[-2]) + 1)
+            return subprocess.CompletedProcess(argv, 0, json.dumps([[3, 9], missing, data]).encode(), b"")
 
         log = io.StringIO()
-        with patch.object(transport.subprocess, "run", side_effect=fake), redirect_stdout(log):
+        with patch.object(transport, "_BOOT") as local, \
+                patch.object(transport.subprocess, "run", side_effect=fake), redirect_stdout(log):
+            local.read_text.return_value = profile(1)["boot"]
             self.assertEqual(transport.check_tools(hosts), 0)
         self.assertIn("可运行采集程序 18/18，预检工具齐全 17/18", log.getvalue())
         self.assertIn("nvme、ipmitool", log.getvalue())
@@ -335,6 +364,17 @@ class PrivilegedCollector(unittest.TestCase):
                     patch("subprocess.run", side_effect=[outcome, self.ok]) as run:
                 self.assertEqual(self.ctx.cmd(command.split()[0], command.split()), (0, "evidence"))
                 self.assertEqual(run.call_count, 2)
+
+    def test_ipmi_alias_parent_denied_is_distinct_from_absent_device(self):
+        diagnostic = b"Could not open device at /dev/ipmi0 or /dev/ipmi/0 or /dev/ipmidev/0"
+        failed = subprocess.CompletedProcess([], 1, b"", diagnostic)
+        for error, rc in ((PermissionError(), 0), (FileNotFoundError(), 1)):
+            with self.subTest(error=error), patch("os.path.exists", return_value=False), \
+                    patch("os.stat", side_effect=[FileNotFoundError(), FileNotFoundError(), error]), \
+                    patch("subprocess.run", side_effect=[failed, self.ok]) as run:
+                result = self.ctx.cmd(type(error).__name__, ["ipmitool", "mc", "info"])
+                self.assertEqual(result[0], rc)
+                self.assertEqual(run.call_count, 2 if rc == 0 else 1)
 
     def test_sysfs_authorization_is_attribute_specific(self):
         for filename in ("devices/system/edac/mc/mc1/ue_count", "class/thermal/thermal_zone1/temp",

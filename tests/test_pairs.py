@@ -57,6 +57,22 @@ class Schedule(unittest.TestCase):
             self.assertEqual(tray["rows"][-1]["status"], "UNKNOWN")
             self.assertEqual(tray["rows"][-1]["details"]["skip_reason"], "permission")
 
+    def test_both_failures_survive_and_only_denied_endpoint_needs_permissions(self):
+        group = [self.rack.inventory(i) for i in (0, 1)]
+        plans = [dict(tray=tray["tray"], role=i) for i, tray in enumerate(group)]
+        result = wire._verdict(plans, [
+            dict(plans[0], status="SKIP", note="缺少库", skip_reason="missing_tool"),
+            dict(plans[1], status="SKIP", note="无权访问", skip_reason="permission"),
+        ])
+        pairs._record(group, {"T01", "T02"}, pairs.NET, 0, [dict(device="mlx5_0:1")] * 2, result)
+        a, b = (t["rows"][-1] for t in group)
+        self.assertEqual(a["details"]["skip_reason"], "missing_tool")
+        self.assertEqual(b["details"]["skip_reason"], "permission")
+        self.assertEqual(b["status"], "UNKNOWN")
+        for row in (a, b):
+            self.assertIn("T01 缺少库", row["summary"])
+            self.assertIn("T02 无权访问", row["summary"])
+
     def test_one_failed_matrix_only_excludes_that_pair(self):
         r = self.rack
         r.use_hosts_only("--start", "--trays", "T01,T02")
@@ -208,8 +224,17 @@ class Framing(unittest.TestCase):
     def test_malformed_endpoint_evidence_cannot_pass(self):
         plans = self.plans("rdma_rc")
         results = [dict(tray=p["tray"], role=i, status="PASS",
-                        data=dict(p, verified=True, bytes=4096, qpn=i+1, peer_qpn=2-i, gid=str(i),
+                        data=dict(p, verified=True, bytes=4096, qpn=i+2, peer_qpn=3-i, gid=str(i),
                                   peer_gid=str(1-i), wc_status=0, opcode=128*i)) for i, p in enumerate(plans)]
+        self.assertEqual(wire._verdict(plans, results)["status"], "PASS")
+        with self.assertRaises(ValueError):
+            wire._verdict(plans, results[:1])
+        with patch.dict(results[0], role=False), self.assertRaises(ValueError):
+            wire._verdict(plans, results)
+        for key, value in (("bytes", 4096.0), ("wc_status", False), ("opcode", False), ("qpn", 2.0),
+                           ("peer_qpn", 3.0)):
+            with self.subTest(key=key), patch.dict(results[0]["data"], {key: value}), self.assertRaises(ValueError):
+                wire._verdict(plans, results)
         for key in ("peer_gid", "bytes", "verified", "wc_status", "opcode", "peer_qpn", "rdma_port", "mode"):
             with self.subTest(key=key), patch.dict(results[0]["data"], {key: None}), self.assertRaises(ValueError):
                 wire._verdict(plans, results)

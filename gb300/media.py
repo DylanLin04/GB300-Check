@@ -157,14 +157,15 @@ def _checksum(path):
     return f"{_sha(path)}  {path.name}\n"
 
 
-def verify(path: Path) -> Path:
-    """Verify the external hash and all expected members without extracting."""
+def verify(path: Path, *, source_root=None) -> Path:
+    """Verify the external hash, release files and packages without extracting."""
     try:
         path = _archive(path)
         sidecar = path.with_suffix(".tar.sha256")
         if not path.is_file() or not sidecar.is_file():
             raise ValueError("缺少离线包或配套的 .tar.sha256 文件")
         items = packages()
+        source_root = Path(source_root) if source_root is not None else LOCK.parent.parent
         if path.stat().st_size > sum(p["size"] for p in items.values()) + 16 * 1024 * 1024 or sidecar.stat().st_size > 512:
             raise ValueError("离线包或校验文件大小异常")
         if sidecar.read_text(encoding="utf-8") != _checksum(path):
@@ -185,6 +186,11 @@ def verify(path: Path) -> Path:
                     expected = _manifest(items) if name == SUMS else LOCK.read_bytes()
                     if member.size != len(expected) or archive.extractfile(member).read() != expected:
                         raise ValueError("归档的软件清单校验失败 " + name)
+                else:
+                    source = _plain(source_root, name)
+                    if (not source.is_file() or source.stat().st_size != member.size
+                            or _digest(archive.extractfile(member)) != _sha(source)):
+                        raise ValueError("离线包与当前程序版本不一致，请重新打包并校验 " + name)
         if missing:
             raise ValueError("离线包缺少 " + ", ".join(sorted(missing)))
         return path
@@ -215,7 +221,7 @@ def prepare(root: Path, dest: Path = None) -> Path:
                     archive.addfile(member, stream)
         sidecar = staged.with_suffix(".tar.sha256")
         sidecar.write_text(_checksum(staged), encoding="utf-8")
-        verify(staged)
+        verify(staged, source_root=root)
         staged.replace(path)
         sidecar.replace(path.with_suffix(".tar.sha256"))
     return path

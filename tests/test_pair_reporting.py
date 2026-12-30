@@ -97,6 +97,20 @@ class TestPairReporting(unittest.TestCase):
         doc["rows"].extend([item, item])
         self.assertIn("35/36 对", report.pair_progress(doc))
 
+    def test_swapped_roles_and_crossed_card_positions_never_count(self):
+        doc = rack()
+        a = find(doc, "T01", "cross_gpu/GPU0")
+        b = find(doc, "T02", "cross_gpu/GPU0")
+        a["details"]["role"], b["details"]["role"] = 1, 0
+        self.assertIn("35/36 对", report.pair_progress(doc))
+        doc = rack()
+        for i in (0, 1):
+            source = find(doc, "T01", f"cross_gpu/GPU{i}")["details"]
+            dest = find(doc, "T02", f"cross_gpu/GPU{1-i}")["details"]
+            source["peer_device"] = f"GPU{1-i}"
+            dest.update(peer_device=f"GPU{i}", pair_id=source["pair_id"])
+        self.assertIn("34/36 对", report.pair_progress(doc))
+
     def test_rdma_device_and_pair_identity(self):
         doc = rack()
         a = find(doc, "T01", "rdma/mlx5_0:1")

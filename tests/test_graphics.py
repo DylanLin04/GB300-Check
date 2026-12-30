@@ -8,7 +8,7 @@ DOMAIN = "12345678-1234-1234-1234-123456789012"
 
 
 def uid(i):
-    return f"GPU-00000000-0000-0000-0000-{i:012d}"
+    return f"GPU-012abcde-0000-0000-0000-{i:012d}"
 
 
 def card(i):
@@ -101,6 +101,24 @@ class TestGraphics(unittest.TestCase):
         self.assertEqual(ctx.check("gpu"), "FAIL")
         ctx.data["gpu_list"] = ctx.data["gpu_list"].replace(uid(0), uid(1))
         self.assertEqual(ctx.check("gpu", "GPU清单"), "FAIL")
+
+    def test_canonical_identity_and_invalid_uuid(self):
+        ctx = Snapshot()
+        ctx.data["gpu_list"] = ctx.data["gpu_list"].replace(uid(0), uid(0).upper())
+        self.assertEqual(ctx.check("gpu", "GPU清单"), "PASS")
+        self.assertEqual(ctx.out["gpu", "GPU0"][1]["uuid"], uid(0))
+        for value, expected in (("GPU-00000000-0000-0000-0000-000000000000", "UNKNOWN"),
+                                ("GPU-1234", "UNKNOWN"), (uid(1).upper(), "FAIL")):
+            with self.subTest(value=value):
+                ctx = Snapshot()
+                for key in ("gpu_list", "gpu_xml"):
+                    ctx.data[key] = ctx.data[key].replace(uid(0), value)
+                self.assertEqual(ctx.check("gpu", "GPU清单"), expected)
+                self.assertEqual(ctx.out["gpu", "GPU0"][0], "UNKNOWN")
+                self.assertEqual(ctx.out["gpu", "GPU2"][0], "PASS")
+                self.assertEqual(ctx.out["fabric", "拓扑"][0], "PASS")
+                if expected == "UNKNOWN":
+                    self.assertIsNone(ctx.out["gpu", "GPU0"][1]["uuid"])
 
     def test_domain_and_topology(self):
         ctx = Snapshot()

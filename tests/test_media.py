@@ -90,6 +90,18 @@ class OfflineMedia(unittest.TestCase):
         with self.assertRaises(ValueError):
             media.verify(path)
 
+    def test_old_source_with_matching_external_checksum_is_not_current(self):
+        path = media.prepare(self.root)
+        for name in ("gb300/worker.py", "scripts/install_on_gb300.sh", "README.md"):
+            with self.subTest(name=name):
+                source = self.root / name
+                original = source.read_bytes()
+                source.write_bytes(b"x" + original[1:])
+                with self.assertRaisesRegex(ValueError, "当前程序版本不一致"):
+                    media.verify(path)
+                source.write_bytes(original)
+        self.assertEqual(media.verify(path), path)
+
     def test_prepare_and_check_bundle(self):
         for name in ("configs/hosts.txt", "configs/site.json", "configs/rack_devices.json",
                      "configs/bmc.txt", "configs/management.txt", "configs/management-ca.pem", "gb300/local.py", "tests/extra.py", ".env", "local.log"):

@@ -173,7 +173,7 @@ def _csv(path, header, values):
 
 def _module_report(dest, key, doc, rows, pairs=None):
     gaps = pairs.gaps if pairs else {}
-    status = report_gen.module_status(rows, bool(gaps))
+    status = report_gen.module_status(rows, bool(gaps), doc=doc)
     counts = Counter(_status(r) for r in rows)
     by_tray = defaultdict(list)
     metrics, details = [], []
@@ -199,7 +199,7 @@ def _module_report(dest, key, doc, rows, pairs=None):
             unit = next((u for suffix, u in units.items() if name.endswith(suffix)), "")
             metrics.append((r["section"], host, r["device"], name, value, unit, _status(r),
                             r["summary"], r["details"].get("captured_at") or doc.get("started")))
-    trays = {t: report_gen.module_status(records, t in gaps) for t, records in sorted(by_tray.items())}
+    trays = {t: report_gen.module_status(records, t in gaps, doc=doc) for t, records in sorted(by_tray.items())}
     title = specs.module_title(key)
     summary = dict(run=dest.name, module=key, module_title=title, session_id=_id(dest.parent),
                    started=doc.get("started"), finished=doc.get("finished"), scope=doc.get("scope"),

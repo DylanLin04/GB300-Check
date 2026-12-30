@@ -38,8 +38,13 @@ def _verbs():
     except ModuleNotFoundError as exc:
         raise Skip("missing_tool", "缺少 python3-pyverbs 或相关模块") from exc
     except (ImportError, OSError) as exc:
+        if isinstance(exc, PermissionError) or "Permission denied" in str(exc):
+            raise Skip("permission", "无权加载 pyverbs 或其依赖库") from exc
         raise Skip("unsupported", "无法加载 pyverbs，请核对 Python 版本、libibverbs 和网卡驱动") from exc
-    return SimpleNamespace(**locals())
+    return SimpleNamespace(e=e, AHAttr=AHAttr, GlobalRoute=GlobalRoute, GID=GID, CQ=CQ,
+                           Context=Context, MR=MR, PD=PD, PyverbsError=PyverbsError,
+                           QP=QP, QPInitAttr=QPInitAttr, QPCap=QPCap, QPAttr=QPAttr,
+                           SGE=SGE, SendWR=SendWR, RecvWR=RecvWR)
 
 
 def _check_pci(dev, pci):
@@ -62,7 +67,8 @@ def _roce_route(plan):
         args = ["-j", "route", "get", str(dst), "from", str(src)]
         deadline = time.monotonic() + 2
         try:
-            result = subprocess.run(["ip", *args], stdin=subprocess.DEVNULL, capture_output=True, timeout=2)
+            result = subprocess.run(["ip", *args], stdin=subprocess.DEVNULL, capture_output=True, timeout=2,
+                                    env={"PATH": "/usr/sbin:/usr/bin:/sbin:/bin", "LC_ALL": "C"})
         except PermissionError:
             result = None
         if result is None or (result.returncode and re.search(rb"Permission denied|Operation not permitted", result.stderr)):
@@ -232,11 +238,15 @@ def run(plan, exchange):
             return _transfer(v, plan, exchange, ctx, int(ident[2]), pd, cq, mr)
     except (v.PyverbsError, OSError) as exc:
         code = getattr(exc, "error_code", getattr(exc, "errno", None))
-        if code in (errno.EACCES, errno.EPERM):
+        # query_gid_table in Pyverbs 50 passes through negative errno values.
+        # -1 also denotes an unspecified error, so do not treat it as EPERM.
+        if isinstance(code, int) and code < -1:
+            code = -code
+        if isinstance(exc, PermissionError) or code in (errno.EACCES, errno.EPERM):
             raise Skip("permission", "无权使用 RDMA 端口或注册内存，请核对 uverbs 和 memlock 权限") from exc
         if code == errno.ENOMEM:
-            raise Skip("prerequisite", "RDMA 资源分配失败，请核对 memlock 限额及可用内存")
-        if code in (errno.ENOSYS, errno.EOPNOTSUPP, -errno.EOPNOTSUPP):
+            raise Skip("prerequisite", "RDMA 资源分配失败，请核对 memlock 限额及可用内存") from exc
+        if code in (errno.ENOSYS, errno.EOPNOTSUPP):
             raise Skip("unsupported", "设备或驱动不支持所需的 RDMA verbs 操作") from exc
         if code in (errno.ENODEV, errno.ENOENT) or "Failed to find device" in str(exc):
             raise Skip("prerequisite", "未找到指定 RDMA 设备，请核对端口和驱动") from exc

@@ -78,7 +78,7 @@ def _page_result(node):
         return _error(item, exc)
 
 
-def _cores_and_memory(deadline, modules):
+def _cores_and_memory(deadline, modules, sudo=None):
     cpu_test = "05_cpu" in modules
     memory_test = "06_memory" in modules
     if not (cpu_test or memory_test):
@@ -110,12 +110,21 @@ def _cores_and_memory(deadline, modules):
             group, node = None, None
             if cpu_test:
                 try:
-                    identity = (root / "topology/thread_siblings_list").read_text().strip()
+                    topology = root / "topology/thread_siblings_list"
+                    try:
+                        identity = topology.read_text().strip()
+                    except PermissionError:
+                        if sudo is None:
+                            raise
+                        record = _sudo_once(sudo, ["/usr/bin/cat", str(topology)], deadline)
+                        identity = "" if record.returncode else record.stdout.decode("ascii", errors="replace").strip()
                     if not identity or identity in siblings:
                         results.append(_row(item, "INCOMPLETE", "物理核身份不明或重复"))
                     else:
                         group = identity
                         siblings.add(group)
+                except _Denied as exc:
+                    results.append(_row(item, "UNKNOWN", str(exc), "permission"))
                 except Exception as exc:
                     results.append(_error(item, exc))
             if memory_test and nodes != {0, 1}:
@@ -443,7 +452,7 @@ def run(facts, peers, modules, *, sudo=None):
     deadline = time.monotonic() + 18
     if "05_cpu" in modules or "06_memory" in modules:
         try:
-            results.extend(_cores_and_memory(deadline, modules))
+            results.extend(_cores_and_memory(deadline, modules, sudo=sudo))
         except Exception as exc:
             for module, item in (("05_cpu", "cpu/coverage"), ("06_memory", "memory/coverage")):
                 if module in modules:

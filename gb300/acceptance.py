@@ -9,6 +9,7 @@ from pathlib import Path
 import re
 import shlex
 import sys
+import warnings
 
 from . import cabinet, disks, pairs, targets, snapshot as exports
 from . import deploy, media, power, preflight, rack as management, redfish, report_gen, session, specs
@@ -102,6 +103,8 @@ def parse(argv):
         config.add_argument(option, action="store_true", help=argparse.SUPPRESS)
     config.add_argument("--trays", type=tray_ids, metavar="T01,T03", help="只给指定托盘做功能验证，也可写 T01-T17")
     a = p.parse_args(argv)
+    if any(value is not None and not value.strip() for value in (a.report, a.pack)):
+        p.error("测试编号不能为空，请核对 --report 或 --finish 后的测试编号")
     if a.rack_status:
         if any((a.hosts, a.redfish, a.ca_file, a.snapshot, a.site, a.export_bmc, a.check_only, a.install_tools,
                 a.plan_tools, a.powered_safe, a.functional, a.attended, a.trays)):
@@ -226,7 +229,12 @@ def _bmc(path, hosts, ca):
     if not sys.stdin.isatty():
         raise ValueError("请从交互终端输入 Redfish 只读凭据")
     user = input("Redfish 只读用户名 > ")
-    password = getpass.getpass("Redfish 口令（不回显）> ")
+    try:
+        with warnings.catch_warnings():
+            warnings.simplefilter("error", getpass.GetPassWarning)
+            password = getpass.getpass("Redfish 口令（不回显）> ")
+    except getpass.GetPassWarning as exc:
+        raise ValueError("无法隐藏 Redfish 口令，请使用交互终端") from exc
     def one(i):
         ctx = Context(preflight.TRAYS[i], hosts[i] if hosts else "", hosts)
         try:
@@ -432,7 +440,7 @@ def show_result(folder, status):
     print(report_gen.retest_summary(folder))
 
 
-def rack_progress(trays, functional):
+def rack_progress(trays, functional, modules=MODULES):
     rows = [r for tray in trays for r in tray["rows"]]
     def unique(section, pattern, field):
         return len({r["details"][field] for r in rows if r["section"] == section
@@ -445,7 +453,13 @@ def rack_progress(trays, functional):
                   if r["section"] == "function" and r["status"] == "PASS"}
         gpu = sum(bool(re.fullmatch("GPU[0-3]", d)) for _, d in passed)
         nccl = sum(d == "NCCL" for _, d in passed)
-        print(f"单次功能通过　矩阵校验 {gpu}/72 张卡，同托盘四卡 NCCL {nccl}/18 台")
+        progress = []
+        if "01_gpu" in modules:
+            progress.append(f"矩阵校验 {gpu}/72 张卡")
+        if "02_comm_nvlink" in modules:
+            progress.append(f"同托盘四卡 NCCL {nccl}/18 台")
+        if progress:
+            print("单次功能通过　" + "，".join(progress))
 
 
 def collect(args):
@@ -562,7 +576,7 @@ def collect(args):
         _active(trays, rack, snapshot, site, folder, args, offline, credentials)
         credentials.clear()
         if args.rack:
-            rack_progress(trays, args.functional)
+            rack_progress(trays, args.functional, args.modules)
     _save_tray(folder, rack.finish())
     doc = dict(version=1, scope=scope, hosts=hosts, started=rack.started, finished=stamp(),
                active=args.functional, modules=args.modules, selected_trays=args.trays,
@@ -590,7 +604,8 @@ def collect(args):
 
 def find_session(target, output):
     if target == "latest":
-        candidates = [p for p in output.glob("session_*") if not p.is_symlink()
+        candidates = [p for p in output.glob("session_*")
+                      if re.fullmatch(r"session_[0-9]{8}_[0-9]{6}(?:_[0-9]{6})?", p.name) and not p.is_symlink()
                       and (p / "run_data.json").is_file() and (p / "SHA256SUMS").is_file()]
         if not candidates:
             raise ValueError(f"在 {output} 下未找到可用的检查记录。请核对 --output 或 REPORT_DIR，"

@@ -171,6 +171,16 @@ class PeripheralTest(unittest.TestCase):
         self.assertEqual(tray.rows["network", "inventory"][0], "FAIL")
         self.assertEqual(tray.rows["disk", "inventory"][0], "UNKNOWN")
 
+    def test_ethtool_underscored_statistics_preserve_uncorrectable_count(self):
+        for value, state in ((0, "PASS"), (7, "WARN")):
+            tray = Tray()
+            tray.out["io_stat_mlx5_0_1"] = "rx_packets: 70"
+            tray.out["io_fec_mlx5_0_1"] = f"Statistics:\n  corrected_blocks: 91\n  uncorrectable_blocks: {value}"
+            peripherals.collect(tray)
+            actual, meta = tray.rows["network", "mlx5_0:1"]
+            self.assertEqual(actual, state)
+            self.assertEqual(meta["counters"]["fec_uncorrectable"], value)
+
     def test_unbound_pci_is_reported(self):
         tray = Tray()
         tray.out["io_hca"] = tray.out["io_hca"].replace("mlx5_2", "")

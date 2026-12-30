@@ -92,26 +92,45 @@ def _io(procs, outgoing, deadline):
 
 def _verified(plan, data):
     if (not isinstance(data, dict) or data.get("mode") != plan["mode"] or data.get("verified") is not True
-            or data.get("bytes") != 4096 or type(data.get("role")) is not int or data["role"] != plan["role"]):
+            or type(data.get("bytes")) is not int or data["bytes"] != 4096
+            or type(data.get("role")) is not int or data["role"] != plan["role"]):
         return False
-    keys = ("uuid", "peer_uuid") if plan["mode"] == "cuda_fabric" else ("rdma_port", "peer_port", "pci", "link_layer")
+    if plan["mode"] == "cuda_fabric":
+        keys = ("uuid", "peer_uuid")
+    else:
+        # JSON booleans compare equal to 0 and 1 in Python. Neither is a completion record.
+        if (any(type(data.get(k)) is not int for k in ("qpn", "peer_qpn", "wc_status", "opcode"))
+                or not 2 <= data["qpn"] <= 0xffffff
+                or not all(isinstance(data.get(k), str) and data[k].strip() for k in ("gid", "peer_gid"))):
+            return False
+        keys = ("rdma_port", "peer_port", "pci", "link_layer")
     return all(data.get(k) == plan[k] for k in keys)
 
 
 def _verdict(plans, results):
     # The only persistent data are fixed evidence fields and known diagnostic text.
+    if len(plans) != 2 or len(results) != 2:
+        raise ValueError
     for plan, item in zip(plans, results):
-        if (item.get("tray") != plan["tray"] or item.get("role") != plan["role"]
+        if (item.get("tray") != plan["tray"] or type(item.get("role")) is not int
+                or item["role"] != plan["role"]
                 or item.get("status") not in ("PASS", "SKIP", "ABORT", "FAIL", "UNKNOWN")):
             raise ValueError
-    for state in ("FAIL", "UNKNOWN", "SKIP"):
-        for endpoint in results:
-            if endpoint["status"] == state:
-                reason = endpoint.get("skip_reason")
-                if state == "SKIP" and reason not in ("permission", "missing_tool", "unsupported", "prerequisite"):
-                    reason = "prerequisite"
-                return dict(status=state, note=f'{endpoint["tray"]} {endpoint["note"][:320]}',
-                            skip_reason=reason if state == "SKIP" else None)
+    faults = [r for r in results if r["status"] in ("FAIL", "UNKNOWN", "SKIP")]
+    if faults:
+        # Independent errors can occur before the first exchange. Preserve both
+        # causes without attributing a denied device on one tray to its peer.
+        reasons = {}
+        for r in faults:
+            if not isinstance(r.get("note"), str) or not r["note"].strip():
+                raise ValueError
+            if r["status"] == "SKIP":
+                why = r.get("skip_reason")
+                reasons[r["tray"]] = why if why in ("permission", "missing_tool", "unsupported") else "prerequisite"
+        state = next(s for s in ("FAIL", "UNKNOWN", "SKIP") if any(r["status"] == s for r in faults))
+        note = "。".join(f'{r["tray"]} {r["note"][:320]}' for r in faults)
+        reason = "permission" if "permission" in reasons.values() else next(iter(reasons.values()), None)
+        return dict(status=state, note=note, skip_reason=reason, endpoint_reasons=reasons)
     if not all(r["status"] == "PASS" and _verified(p, r.get("data")) for p, r in zip(plans, results)):
         raise ValueError
     evidence = [{k: v for k, v in r["data"].items() if k in FIELDS and type(v) in (str, int, bool)}

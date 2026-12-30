@@ -142,8 +142,12 @@ def _record(group, selected, module, index, ends, outcome):
         key = f"pair_{prefix}{index}"
         d = dict(pair_id=ident, peer_tray=group[1-role]["tray"],
                  peer_device=(ends[1-role] or {}).get("device", ""), transport=mode, role=role)
-        if outcome.get("skip_reason"):
-            d["skip_reason"] = outcome["skip_reason"]
+        reasons = outcome.get("endpoint_reasons")
+        reason = reasons.get(tray["tray"]) if reasons is not None else outcome.get("skip_reason")
+        if reason:
+            d["skip_reason"] = reason
+        elif outcome["status"] == "SKIP":
+            d["skip_reason"] = "prerequisite"
         if outcome["status"] == "PASS":
             d.update(verified=True, bytes=4096)
         evidence = dict(d, device=endpoint["device"], status=outcome["status"], note=outcome["note"],

@@ -260,6 +260,17 @@ class PairStats:
         return f"{self.passed[tray]}/{self.per_tray}" if self.seen[tray] else None
 
 
+def _valid_endpoint(end, peer, endpoints, counts, devices, total, transport):
+    tray, device, state, d = end
+    return (state == "PASS" and endpoints[tray, device] == 1 and counts[tray] <= total
+            and (tray, device) in devices
+            and PARTNER.get(tray) == peer[0] == d.get("peer_tray") and d.get("peer_device") == peer[1]
+            and (transport != "cuda_fabric" or device == peer[1])
+            and d.get("transport") == transport and type(d.get("role")) is int
+            and d["role"] == int(tray > peer[0])
+            and type(d.get("bytes")) is int and d["bytes"] == 4096 and d.get("verified") is True)
+
+
 def pair_stats(doc):
     """Cross-check two endpoints before crediting a transfer, including on report replay."""
     if doc.get("pair_checks") is not True or doc.get("scope") != "rack" or doc.get("active") is not True:
@@ -289,19 +300,12 @@ def pair_stats(doc):
                    if (dev in GPUS if prefix == "cross_gpu/" else RDMA_PORT.fullmatch(dev))}
         counts = Counter(tray for tray, _ in devices)
 
-        def valid(end, peer):
-            tray, device, state, d = end
-            return (state == "PASS" and endpoints[tray, device] == 1 and counts[tray] <= total
-                    and (tray, device) in devices
-                    and PARTNER.get(tray) == peer[0] == d.get("peer_tray") and d.get("peer_device") == peer[1]
-                    and d.get("transport") == transport and type(d.get("role")) is int and d["role"] in (0, 1)
-                    and type(d.get("bytes")) is int and d["bytes"] == 4096 and d.get("verified") is True)
-
         for pair in pairs.values():
             if len(pair) != 2:
                 continue
             a, b = pair
-            if valid(a, b) and valid(b, a) and a[3]["role"] != b[3]["role"]:
+            if all(_valid_endpoint(end, peer, endpoints, counts, devices, total, transport)
+                   for end, peer in ((a, b), (b, a))):
                 check.passed.update([a[0], b[0]])
         for tray in targets:
             if check.seen[tray] != total:
@@ -486,9 +490,10 @@ def output_names(folder):
             for ext in exts]
 
 
-def module_status(rows, gap=False):
+def module_status(rows, gap=False, *, doc=None):
     """Status of recorded checks in one module. Whole-rack coverage is checked separately."""
-    required = {_status(r) for r in rows if not _optional(r)}
+    required = {_status(r) for r in rows if not _optional(r)
+                and (doc is None or not _scope_only(doc, r))}
     if not required:
         return "NOT_RUN"
     if "FAIL" in required:
@@ -505,10 +510,10 @@ def _module_overview(doc, tag, pairs):
         groups[specs.row_module(r)].append(r)
     for key in specs.MODULE_META:
         rows = groups[key] if key in selected else []
-        counts = Counter(_status(r) for r in rows if not _optional(r))
+        counts = Counter(_status(r) for r in rows if not _optional(r) and not _scope_only(doc, r))
         location = f"{specs.module_dir_prefix(key)}_{tag}" if key in selected else None
         gap = key in pairs and bool(pairs[key].gaps)
-        yield (key, specs.module_title(key), module_status(rows, gap),
+        yield (key, specs.module_title(key), module_status(rows, gap, doc=doc),
                " / ".join(str(counts[k]) for k in ("PASS", "FAIL", "WARN", "UNKNOWN", "SKIP")),
                sum(_optional(r) for r in rows), location)
 

@@ -100,6 +100,16 @@ class Offline(unittest.TestCase):
         for secret in ("reader", "synthetic-key", "private", "Authorization", "Basic "):
             self.assertNotIn(secret, str((self.raw, self.rows)))
 
+    def test_ipv6_literals_have_one_origin_but_other_ports_and_hosts_are_rejected(self):
+        origin = redfish._origin("https://[FD00:0:0:0:0:0:0:1]:443")
+        self.assertEqual(origin, ("fd00::1", 443))
+        path = redfish.ROOT + "Systems/1"
+        ref = {"@odata.id": "https://[fd00::1]" + path}
+        self.assertEqual(redfish._path(ref, origin, "Systems", True), path)
+        for authority in ("[FD00::2]", "[fd00::1]:8443", "[fd00::1]other", "[fd00::1]:"):
+            with self.subTest(authority=authority), self.assertRaises(ValueError):
+                redfish._path({"@odata.id": "https://" + authority + path}, origin, "Systems", True)
+
     def test_only_fixed_paths_and_origin(self):
         for uri in ("http://bmc.example.invalid", "https://user@host", "https://host/x",
                     "https://host?query", "https://host#fragment", "https://host:99999",
@@ -177,6 +187,29 @@ class Offline(unittest.TestCase):
         self.assertEqual(result["Systems/gap1"], "UNKNOWN")
         self.assertEqual(result["Processors01"], "UNKNOWN")
         self.assertEqual(self.calls.count(("GET", "/redfish/v1/Systems/1")), 1)
+
+    def test_ambiguous_or_wrong_resource_cannot_supply_evidence(self):
+        key = "Systems/1/Memory/2"
+        info = self.docs[key]
+        for reply in (dict(info, **link("Systems/1/Memory/3")), dict(info, error={}),
+                      b'{"Model":"RAM","SerialNumber":"1","Status":{"Health":"Critical","Health":"OK","State":"Enabled"}}',
+                      dict(info, reading=float("nan"))):
+            with self.subTest(reply=reply):
+                self.rows.clear()
+                self.docs[key] = reply
+                result = self.inspect()
+                self.assertEqual(result["Memory/gap1"], "UNKNOWN")
+                self.assertNotIn("Memory01", result)
+                self.assertEqual(result["Drives01"], "PASS")
+
+    def test_reject_member_of_different_collection(self):
+        other = "Systems/2/Memory/1"
+        self.docs["Systems/1/Memory"]["Members"] = [link(other)]
+        self.docs[other] = self.info("Memory")
+        result = self.inspect()
+        self.assertEqual(result["Memory/gap1"], "UNKNOWN")
+        self.assertNotIn(("GET", redfish.ROOT + other), self.calls)
+        self.assertEqual(result["Storage01"], "PASS")
 
     def test_capped_walk(self):
         with patch.object(redfish, "MAX_REQUESTS", 4):
