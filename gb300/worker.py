@@ -36,7 +36,7 @@ class Context:
         self.tray, self.host, self.hosts = tray, host, hosts
         self.raw, self.rows = {}, []
         self.started = stamp()
-        self.deadline = time.monotonic() + 65
+        self.deadline = time.monotonic() + 95
 
     def add(self, section, device, status, summary, details=None, evidence=None):
         keys = [evidence] if isinstance(evidence, str) else list(evidence or [])
@@ -69,7 +69,9 @@ class Context:
         if key in self.raw or not re.fullmatch(r"[a-zA-Z0-9_.-]+", key):
             raise ValueError("证据标识无效")
         start = time.monotonic()
-        remaining = min(seconds, 6, self.deadline - start)
+        # Large in-band SDR tables over KCS/SSIF can take tens of seconds.
+        sdr = key == "host_sdr" and argv == ["ipmitool", "sdr", "elist", "all"]
+        remaining = min(seconds, 35 if sdr else 6, self.deadline - start)
         out = err = ""
         error = None
         try:
@@ -90,7 +92,7 @@ class Context:
         if key == "kernel_faults":
             out = "\n".join(re.sub(r"(?i)\b(pid|name|process)\s*[=:].*", "[redacted]", s)
                             for s in out.splitlines() if re.search(
-                                r"NVRM: Xid|NVRM: SXid|PCIe Bus Error|EDAC .*\bUE\b|Hardware Error:|uncorrected hardware error", s, re.I))
+                                r"NVRM: Xid|NVRM: SXid|PCIe Bus Error|AER:.*(?:Uncorrected|Fatal)|GHES.*Hardware Error|EDAC .*\bUE\b|Hardware Error\]?:|uncorrected hardware error", s, re.I))
         if "-x" in argv and argv[0] == "nvidia-smi":
             out = re.sub(r"<processes>.*?(?:</processes>|$)", "<processes/>", out, flags=re.S)
         if len(out) > 2_000_000 or len(err) > 65536:
