@@ -65,9 +65,24 @@ class Unavailable(Exception):
     pass
 
 
+class MissingCapability(Unavailable):
+    """只标记可明确归因于环境的缺项，不能用来跳过身份或授权检查。"""
+
+    def __init__(self, scope, reason, message):
+        super().__init__(message)
+        self.scope = scope
+        self.reason = reason
+
+
 def _check(rc, fn, args):
     if rc:
         msg = f"{fn.__name__} 返回 {rc}"
+        if fn.__name__ in ("cuInit", "cuModuleLoadData"):
+            scope = "cuda" if fn.__name__ == "cuInit" else "matrix"
+            if rc == 800:
+                raise MissingCapability(scope, "permission", f"权限不足，{msg}")
+            if rc == 801 or (scope == "matrix" and rc in (209, 221, 222)):
+                raise MissingCapability(scope, "unsupported", f"当前 CUDA 环境不支持该操作，{msg}")
         if fn.__name__.startswith("cu") and rc in (34, 35, 100, 101, 209, 218, 221, 222, 801, 803, 804):
             raise Unavailable(msg)
         raise RuntimeError(msg)
@@ -75,13 +90,22 @@ def _check(rc, fn, args):
 
 
 def _load(name, specs):
+    scope = "cuda" if name == "libcuda.so.1" else "nccl"
     try:
         lib = c.CDLL(name)
-        for func, signature in specs.items():
+    except OSError as exc:
+        if isinstance(exc, PermissionError) or "Permission denied" in str(exc):
+            raise MissingCapability(scope, "permission", f"权限不足，无法加载 {name} 或其依赖库") from exc
+        if isinstance(exc, FileNotFoundError) or "No such file or directory" in str(exc):
+            raise MissingCapability(scope, "missing_tool", f"未找到 {name} 或其依赖库，不支持该操作") from exc
+        raise Unavailable(f"{name} 加载异常") from exc
+    for func, signature in specs.items():
+        try:
             fn = getattr(lib, func)
-            fn.argtypes, fn.restype, fn.errcheck = signature, I, _check
-    except (OSError, AttributeError) as exc:
-        raise Unavailable(f"{name} 或必要接口不可用") from exc
+        except AttributeError as exc:
+            missing = "matrix" if func in MATRIX else scope
+            raise MissingCapability(missing, "unsupported", f"{name} 不支持 {func} 接口") from exc
+        fn.argtypes, fn.restype, fn.errcheck = signature, I, _check
     return lib
 
 
@@ -188,6 +212,9 @@ def main(args):
         expected, observed = _run(mode, ids)
         result.update(expected=expected, observed=observed)
         rc, message = (0, "一次计算结果一致") if observed == expected else (1, "计算结果不符")
+    except MissingCapability as exc:
+        result.update(unavailable=exc.scope, skip_reason=exc.reason)
+        rc, message = 77, str(exc)
     except Unavailable as exc:
         rc, message = 77, str(exc)
     except Exception as exc:
