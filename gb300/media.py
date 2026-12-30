@@ -12,18 +12,20 @@ PREFIX = "gb300-check/"
 FILES = (
     ".gitattributes", ".gitignore", "README.md", "run_gb300.sh",
     "configs/apt_arm64.json", "scripts/install_on_gb300.sh",
-    "configs/hosts.txt.example", "configs/gb300_theoretical_specs.json",
+    "configs/hosts.txt.example", "configs/management.txt.example", "configs/gb300_theoretical_specs.json",
     "docs/测试详细手册.md", "tools/gpu_gemm_bench.py", "tools/gpu_fabric_once.py", "tools/rdma_once.py",
     "scripts/00_run_env.sh", "scripts/01_run_gpu.sh", "scripts/02_run_comm_nvlink.sh",
     "scripts/03_run_power.sh", "scripts/05_run_cpu.sh", "scripts/06_run_memory.sh",
     "scripts/07_run_storage.sh", "scripts/08_run_network.sh", "scripts/common.sh",
     "scripts/check_env.sh", "scripts/download_offline_deps.sh",
     *(f"gb300/{name}.py" for name in (
-        "__init__", "acceptance", "checks", "deploy", "disks", "extras", "inventory_doc",
+        "__init__", "cabinet", "cumulus", "readonly", "supply", "switches", "targets",
+        "acceptance", "checks", "deploy", "disks", "extras", "inventory_doc",
         "media", "modules", "pairs", "pair_transport", "pair_worker", "power", "preflight", "rack", "redfish", "report_gen",
         "session", "snapshot", "specs", "worker")),
     "tests/__init__.py",
     *(f"tests/test_{name}.py" for name in (
+        "cabinet", "cumulus", "readonly", "supply", "switches",
         "acceptance", "evidence", "forward", "functional", "graphics", "host", "management",
         "gpu_fabric", "pairs", "pair_reporting", "rdma_once",
         "media", "install", "deploy", "modules", "peripherals", "rack", "redfish", "report", "snapshot", "tiny")),
@@ -137,7 +139,7 @@ def download(root):
     print("ARM64 软件包校验通过", verify_tree(root), flush=True)
     print("离线包包含主机工具、NCCL 运行库、Pyverbs 及依赖。此步骤不安装软件。")
     print("断网前，请按手册核对 18 台的系统、驱动、IMEX、网络和 SSH 权限。")
-    print("只需准备 T01 到 T18 的 18 个 SSH 管理地址，在 T01 填写 configs/hosts.txt。")
+    print("准备 18 台计算托盘的 SSH 地址和独立设备管理地址，在 T01 填写 hosts.txt 和 management.txt。")
 
 
 def _archive(path):
