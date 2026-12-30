@@ -42,7 +42,7 @@ class Offline(unittest.TestCase):
         fake = patch.object(redfish.http.client, "HTTPSConnection", endpoint)
         fake.start()
         self.addCleanup(fake.stop)
-        for kind in ("Systems", "Managers"):
+        for kind in ("Systems", "Managers", "Chassis"):
             self.docs[kind] = {"Members": [link(kind + "/1")]}
             self.docs[kind + "/1"] = self.info(kind)
         self.docs["Systems/1"].update(PowerState="Off", Oem={"Password": "private"},
@@ -89,11 +89,11 @@ class Offline(unittest.TestCase):
         self.docs["Managers/1"]["Revision"] = "do-not-save-synthetic-key"
         results = self.inspect()
         self.assertEqual(set(results.values()), {"PASS"})
-        self.assertEqual(len(results), 8)
+        self.assertEqual(len(results), 9)
         self.assertEqual(self.rows["Systems01"][2]["power_state"], "Off")
         self.assertEqual(self.rows["Drives01"][2]["model"], "Disk")
         self.assertEqual(self.rows["PCIeDevices01"][2]["model"], "Adapter")
-        self.assertEqual(self.tls[0][:3], ("bmc.example.invalid", 443, 2))
+        self.assertEqual(self.tls[0][:3], ("bmc.example.invalid", 443, 5))
         self.assertTrue(self.tls[0][3].check_hostname)
         self.assertEqual(self.tls[0][3].verify_mode, ssl.CERT_REQUIRED)
         self.assertEqual({method for method, _ in self.calls}, {"GET"})
@@ -183,6 +183,99 @@ class Offline(unittest.TestCase):
             result = self.inspect()
         self.assertEqual(len(self.calls), 4)
         self.assertEqual(result["access"], "UNKNOWN")
+
+    def test_multi_board_inventory_with_pagination(self):
+        def populate(path, size):
+            entries = [link(f"{path}/{i}") for i in range(size)]
+            for i in range(size):
+                self.docs[f"{path}/{i}"] = self.info(f"Model-{i}")
+            self.docs[path] = {"Members": entries, "Members@odata.count": size}
+            return entries
+
+        boards = populate("Chassis", 18)
+        self.docs["Systems/1"]["Links"] = {"Chassis": boards[:1]}
+        populate("Systems/1/Processors", 6)
+        populate("Systems/1/Memory", 24)
+        path = "Chassis/0/PCIeDevices"
+        devices = populate(path, 48)
+        self.docs["Chassis/0"]["PCIeDevices"] = link(path)
+        self.docs["Systems/1"]["PCIeDevices"] = devices[:12]
+        self.docs[path].update({"Members": devices[:16],
+                                "Members@odata.nextLink": self.url + redfish.ROOT + path + "?$skip=16&$top=16"})
+        self.docs[path + "?$skip=16&$top=16"] = {"Members": devices[16:32], "Members@odata.count": 48,
+                                                "Members@odata.nextLink": "?%24skiptoken=cursor-2"}
+        self.docs[path + "?%24skiptoken=cursor-2"] = {"Members": devices[32:]}
+        result = self.inspect()
+        self.assertEqual(set(result.values()), {"PASS"})
+        self.assertGreater(len(self.calls), 100)
+        self.assertEqual(len(set(self.calls)), len(self.calls))
+        for kind, count in (("Chassis", 18), ("Processors", 6), ("Memory", 24), ("PCIeDevices", 48)):
+            self.assertEqual(sum(d.startswith(kind) for d in result), count)
+
+    def test_invalid_next_links_never_requested(self):
+        for uri in ("https://other.invalid/redfish/v1/Chassis?$skip=1", "/redfish/v1/Systems?$skip=1",
+                    "/redfish/v1/Chassis/1/Actions/Reset?$skip=1", "?$skip=1&foo=bar", "?$skip=abc",
+                    "?$skip=1&$skip=2", "?$top=3", "?$skip=1\r\nBad: header", "?$skiptoken=..%2F..",
+                    42):
+            with self.subTest(uri=uri):
+                self.calls.clear()
+                self.rows.clear()
+                self.docs["Chassis"]["Members@odata.nextLink"] = uri
+                self.assertEqual(self.inspect()["Chassis/gap1"], "UNKNOWN")
+                self.assertFalse(any("?" in p for _, p in self.calls))
+                self.assertNotIn("Bad: header", str(self.rows))
+
+    def test_empty_daughterboard_is_distinct_from_missing_device_class(self):
+        self.docs["Chassis/1"]["Drives"] = link("Chassis/1/Drives")
+        self.docs["Chassis/1/Drives"] = {"Members": [], "Members@odata.count": 0}
+        self.assertEqual(set(self.inspect().values()), {"PASS"})
+        del self.docs["Systems/1/Storage/2"]["Drives"]
+        self.rows.clear()
+        self.assertEqual(self.inspect()["Drives/gap1"], "UNKNOWN")
+
+    def test_duplicate_pages_and_total_mismatch(self):
+        page = "Chassis?$skip=1"
+        self.docs["Chassis"]["Members@odata.nextLink"] = redfish.ROOT + page
+        self.docs["Chassis"]["Members@odata.count"] = 3
+        self.docs["Chassis/2"] = self.info("board2")
+        for tail in ({"Members@odata.nextLink": "?$skip=1"}, {"Members": [link("Chassis/1")]}, {}):
+            with self.subTest(tail=tail):
+                self.calls.clear()
+                self.rows.clear()
+                self.docs[page] = {"Members": [link("Chassis/2")], **tail}
+                self.assertEqual(self.inspect()["Chassis/gap1"], "UNKNOWN")
+                self.assertEqual(self.calls.count(("GET", redfish.ROOT + page)), 1)
+
+    def test_member_cap_spans_pages_and_retains_findings(self):
+        self.docs["Chassis/1"]["Status"]["Health"] = "Critical"
+        self.docs["Chassis"]["Members@odata.nextLink"] = "?$skip=1"
+        self.docs["Chassis?$skip=1"] = {"Members": [link("Chassis/2"), link("Chassis/3")]}
+        self.docs["Chassis/2"] = self.info("board2")
+        with patch.dict(redfish.LIMITS, {"Chassis": 2}):
+            result = self.inspect()
+        self.assertEqual(result["Chassis/gap1"], "UNKNOWN")
+        self.assertEqual(result["Chassis01"], "FAIL")
+        self.assertEqual(result["Chassis02"], "PASS")
+        self.assertNotIn(("GET", redfish.ROOT + "Chassis/3"), self.calls)
+
+    def test_aggregate_byte_cap(self):
+        with patch.object(redfish, "MAX_TOTAL_BYTES", len(Reply(self.docs["Managers"]).payload)):
+            self.assertEqual(self.inspect(), {"access": "UNKNOWN"})
+        self.assertEqual(len(self.calls), 2)
+
+    def test_single_timeout_preserves_other_results(self):
+        original = self.getresponse
+
+        def slow_device():
+            if self.path == "Systems/1/Memory/2":
+                raise TimeoutError
+            return original()
+
+        with patch.object(self, "getresponse", slow_device):
+            result = self.inspect()
+        self.assertEqual(result["Memory/gap1"], "UNKNOWN")
+        self.assertEqual(result["Drives01"], "PASS")
+        self.assertEqual(self.calls.count(("GET", redfish.ROOT + "Systems/1/Memory/2")), 1)
 
     def test_timeout(self):
         wait = threading.Event()
