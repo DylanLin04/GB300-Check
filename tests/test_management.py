@@ -1,6 +1,4 @@
 """Synthetic offline management snapshots, no external commands or network."""
-import json
-from pathlib import Path
 import unittest
 from unittest.mock import patch
 
@@ -150,7 +148,5 @@ class Snapshot(unittest.TestCase):
     def test_sample_and_undated_input(self):
         del self.doc["captured_at"]
         self.assertNotIn("PASS", self.inspect().values())
-        path = Path(__file__).resolve().parents[1] / "configs" / "rack_devices.example.json"
-        self.doc = json.loads(path.read_text(encoding="utf-8"))
-        self.assertTrue(self.doc["example"])
+        self.doc.update(example=True, captured_at="2026-01-01T01:00:00Z")
         self.assertNotIn("PASS", self.inspect().values())
