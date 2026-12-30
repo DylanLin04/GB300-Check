@@ -132,6 +132,8 @@ def _gpus(left, right, matrix, rack):
 
 
 def _record(group, selected, module, index, ends, outcome):
+    if outcome.get("skip_reason") == "permission" and outcome["status"] == "SKIP":
+        outcome = dict(outcome, status="UNKNOWN")
     prefix, mode = MODES[module]
     ident = f'{group[0]["tray"]}-{group[1]["tray"]}-{prefix}-{index:02d}'
     for role, (tray, endpoint) in enumerate(zip(group, ends)):
@@ -155,7 +157,7 @@ def _record(group, selected, module, index, ends, outcome):
                                  evidence=["functional/"+key]))
 
 
-def run(trays, modules, selected, eligible, duplicates, stop, persist, rack):
+def run(trays, modules, selected, eligible, duplicates, stop, persist, rack, *, credentials=None):
     """Use the same scope and tray gates as local actions. No implicit peer outside --trays."""
     selected = set(selected or preflight.TRAYS)
     for n in range(0, len(trays), 2):
@@ -191,7 +193,9 @@ def run(trays, modules, selected, eligible, duplicates, stop, persist, rack):
                         boot = preflight.index_rows(tray["rows"])["host", "boot_id"]["details"]["boot"]
                         plans.append(dict(endpoint, tray=names[role], peer_tray=names[1-role], role=role,
                                           mode=MODES[module][1], token=token, boot=boot))
-                    outcome = pair_transport.transfer([t["host"] for t in group], plans)
+                    hosts = [t["host"] for t in group]
+                    options = {"credentials": credentials} if credentials else {}
+                    outcome = pair_transport.transfer(hosts, plans, **options)
                     if outcome.get("uncertain"):
                         stop = f'{names[0]} / {names[1]} 通信进程是否退出无法确认，停止后续主动验证'
                         print(stop, flush=True)
