@@ -99,6 +99,9 @@ def fetch(index, hosts, local=False, active=None, **options):
                 return ctx.finish()
             raise ValueError(f"清点进程退出 {p.returncode}")
         result = json.loads(p.stdout)
+        # Reject non-finite readings or invalid Unicode on this tray, before
+        # they can prevent saving the entire session.
+        json.dumps(result, ensure_ascii=False, allow_nan=False).encode("utf-8")
         if (result["tray"] != tray or result["host"] != host or not isinstance(result["raw"], dict)
                 or not all(isinstance(result[k], str) for k in ("started", "finished"))
                 or not isinstance(result["rows"], list) or not result["rows"] or any(
@@ -113,7 +116,7 @@ def fetch(index, hosts, local=False, active=None, **options):
                 r.update(status="UNKNOWN", summary="缺少原始证据")
         result["raw"]["transport" if active is None else "active_transport"] = ctx.raw["transport"]
         return result
-    except (ValueError, OSError, KeyError, TypeError, subprocess.TimeoutExpired) as exc:
+    except (ValueError, OSError, KeyError, TypeError, OverflowError, RecursionError, subprocess.TimeoutExpired) as exc:
         reason = type(exc).__name__
         ctx.raw.setdefault("transport", {"error":reason})
         if ctx.raw["transport"].get("rc"):
@@ -205,6 +208,34 @@ def _describe(p):
     return "，".join(notes)
 
 
+# Match scripts/install_on_gb300.sh. A partial package is never overwritten.
+_OFFLINE_TOOLS = {
+    "pciutils": ("lspci",), "dmidecode": ("dmidecode",), "nvme-cli": ("nvme",),
+    "ipmitool": ("ipmitool",), "iproute2": ("ip", "rdma", "devlink"),
+    "ethtool": ("ethtool",), "iputils-ping": ("ping",),
+    "util-linux": ("lscpu", "lsblk", "findmnt", "dmesg"), "libnccl2": ("libnccl.so.2",),
+}
+
+
+def _preparation(results):
+    offline, onsite = {}, {}
+    package = {cmd: name for name, commands in _OFFLINE_TOOLS.items() for cmd in commands}
+    for i, (profile, error) in enumerate(results, 1):
+        if error:
+            continue
+        libs = profile.get("missing_libs")
+        missing = profile["missing"] + (libs if isinstance(libs, list) else [])
+        for cmd in missing:
+            if isinstance(cmd, str):
+                group = offline if cmd in package else onsite
+                group.setdefault(package.get(cmd, cmd), set()).add(f"T{i:02d}")
+    for group, label in ((offline, "离线包可供管理员核对或预演补装"), (onsite, "请现场管理员核对预装和命令路径")):
+        if group:
+            print(label)
+            for name, trays in sorted(group.items()):
+                print(" ", name, "、".join(sorted(trays)))
+
+
 def check_tools(hosts):
     """Probe all hosts. Missing optional tools and libraries affect only their own checks."""
     results = _profiles(hosts)
@@ -220,6 +251,7 @@ def check_tools(hosts):
     privileged = sum(not err and p.get("root") is True for p, err in results)
     print(f"已确认 root 采集权限 {privileged}/{n}")
     if min(complete, platform, libraries, privileged) < n:
+        _preparation(results)
         print("已获准时，可继续只读清点可访问的托盘。具体缺项和原因见采集报告。")
     return 0 if ready == n and all("arch" not in p or not _platform_gap(p) for p, _ in results) else 1
 
