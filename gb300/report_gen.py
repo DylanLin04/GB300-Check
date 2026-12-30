@@ -6,7 +6,7 @@ from collections import Counter, defaultdict
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from . import specs
+from . import cabinet, specs
 from .inventory_doc import (LEVELS, SCOPES, SECTIONS, TRAYS, _asset_tables, _csv_cell, _md, _model,
                             _models, _session_label, _source, _status, _table, build_inventory_dossier)
 
@@ -101,11 +101,24 @@ def _scope_only(doc, row):
     return doc.get("active") is not True or row["tray"] not in (doc.get("selected_trays") or TRAYS)
 
 
+def cabinet_summary(doc):
+    rows = {r["device"]: r for r in doc.get("rows", ()) if r["section"] == "management"
+            and r["tray"] == "RACK" and (r.get("details") or {}).get("category")}
+    return [rows[k] for k in cabinet.NAMES if k in rows]
+
+
 def _advice(row, kind):
     if kind == "范围说明":
         return "本次未安排，需要时按托盘和模块补测"
     if kind == "选装":
         return "按需核对，不影响总评"
+    if row["section"] == "management" and any(k.startswith("controller_") for k in row.get("evidence", [])):
+        reason = (row.get("details") or {}).get("skip_reason")
+        step = {"permission": "核对只读账号和访问权限", "unsupported": "核对管理接口及对应资源路径",
+                "missing_tool": "核对 T01 的 SSH 客户端和交换机的 NVUE"}.get(reason)
+        if _status(row) in ("FAIL", "WARN"):
+            step = "先排查设备故障和告警"
+        return (step or "核对 management.txt、设备归属和原始记录") + "，补查用 bash run_gb300.sh --rack-status"
     if _pair_row(row) and row["tray"] in PARTNER:
         trays = ",".join(sorted([row["tray"], PARTNER[row["tray"]]]))
         module = specs.row_module(row)[:2]
@@ -548,6 +561,12 @@ def write_report(path, doc):
     if pairs:
         totals = "，".join(check.summary() for check in pairs.values())
         lines += [f"**跨托盘传输通过数**　{totals}。每对只计一次，分母为整柜目标。", ""]
+    managed = cabinet_summary(doc)
+    if managed:
+        lines += ["**独立设备与供电**", ""]
+        _table(lines, ("检查项目", "状态", "结果"), ((cabinet.NAMES[r["device"]], _status(r), r["summary"])
+                                                    for r in managed))
+        lines += ["A、B 分别为两路进线。结果只说明本次读取的供电状态。单独补查可用 `bash run_gb300.sh --rack-status`。", ""]
     if doc.get("selected_trays"):
         lines += ["**本次单次功能范围**　" + "、".join(_md(t) for t in doc["selected_trays"])
                   + "。整柜数量仍按 18 台核对。", ""]
@@ -606,7 +625,9 @@ def write_report(path, doc):
                                 for t in doc.get("selected_trays") or TRAYS))
         lines += ["查看模块目录的 `check_details.csv`，按托盘和部件核对两端记录。"
                   "单次传输只能验证配对设备之间的数据传输，不能据此判断其他路径或带宽。", ""]
-    if scope == "management" and not any(r["section"] == "redfish" for r in rows):
+    if scope == "management" and managed:
+        lines += ["本次只查询独立设备，未执行计算托盘功能验证。请按各项结果核对，整柜总评保留为部分检查。", ""]
+    elif scope == "management" and not any(r["section"] == "redfish" for r in rows):
         lines += ["本次依据机柜管理快照核对配置。请在第 4 节核对设备和告警，"
                   "缺少型号或序列号时，从对应设备的管理接口核实。", ""]
     models = list(_models(rows))
