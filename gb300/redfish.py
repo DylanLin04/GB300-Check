@@ -34,6 +34,13 @@ class _Unavailable(Exception):
     pass
 
 
+class _HttpSkip(Exception):
+    """Only explicit denials and unsupported GETs are eligible for SKIP."""
+    def __init__(self, status):
+        super().__init__(status)
+        self.status = status
+
+
 def _origin(url):
     if not isinstance(url, str) or not re.fullmatch(r"https://[A-Za-z0-9.:\[\]-]+/?", url):
         raise ValueError
@@ -128,7 +135,7 @@ def _walk(rows, url, user, password, ca_file, end):
     key = base64.b64encode((user + ":" + password).encode()).decode("ascii")
     context = ssl.create_default_context(cafile=ca_file or None)
     conn = http.client.HTTPSConnection(*origin, timeout=2, context=context)
-    seen, kinds = set(), set()
+    seen, reported = set(), set()
     counts = collections.Counter()
     pending = collections.deque()
 
@@ -151,8 +158,8 @@ def _walk(rows, url, user, password, ca_file, end):
         conn.request("GET", path, headers={"Accept": "application/json", "Authorization": "Basic " + key})
         response = conn.getresponse()
         try:
-            if response.status in (401, 403):
-                raise _Stop("认证失败或只读权限不足，已停止")
+            if response.status in (401, 403, 405, 501):
+                raise _HttpSkip(response.status)
             if response.status != 200:
                 raise _Unavailable(f"HTTP {response.status}，未跟随跳转")
             raw = bytearray()
@@ -207,6 +214,21 @@ def _walk(rows, url, user, password, ca_file, end):
                 continue
             try:
                 doc = get(path)
+            except _HttpSkip as exc:
+                conn.close()
+                details = {"http_status": exc.status, "resource": kind}
+                if exc.status in (401, 403):
+                    reason = "认证未通过" if exc.status == 401 else "只读权限不足"
+                    details["skip_reason"] = "permission"
+                    rows.append(("access", "SKIP", f"{kind} 查询{reason}（HTTP {exc.status}），"
+                                 "跳过本台 BMC 的其余查询", details))
+                    return
+                details["skip_reason"] = "unsupported"
+                reported.add(kind)
+                counts["gap"] += 1
+                rows.append((f"{kind}/gap{counts['gap']}", "SKIP",
+                             f"控制器不支持读取此资源（HTTP {exc.status}），已跳过", details))
+                continue
             except (_Unavailable, ValueError, RecursionError) as exc:
                 conn.close()
                 gap(kind, str(exc) if isinstance(exc, _Unavailable) else "无效 JSON")
@@ -221,7 +243,7 @@ def _walk(rows, url, user, password, ca_file, end):
                 enqueue(kind, members, members=True)
                 continue
             counts[kind] += 1
-            kinds.add(kind)
+            reported.add(kind)
             data = _safe_fields(doc, (user, password, key))
             status = _status(kind, data)
             title = str(data.get("model") or data.get("part_number") or kind)
@@ -235,7 +257,7 @@ def _walk(rows, url, user, password, ca_file, end):
                     enqueue(child, ref)
         for kind in ("Systems", "Managers", "Processors", "Memory", "Storage", "Drives",
                      "NetworkInterfaces", "PCIeDevices"):
-            if kind not in kinds:
+            if kind not in reported:
                 gap(kind, "控制器未返回该类可核实设备")
     finally:
         conn.close()
