@@ -1,0 +1,286 @@
+"""Single-snapshot NVMe / CX-8 / BlueField-3 checks adapted from GB300-Test.
+
+The controller identity, PCIe Gen5 x4 check, SMART fields and port requirements
+come from gb300/{disks,extras,checks}.py. A counter is cumulative, never a delta.
+"""
+import json
+import re
+from collections import Counter
+
+
+def _number(raw):
+    text = str(raw).strip()
+    if re.fullmatch(r"[0-9]{1,40}", text):
+        return int(text)
+    if re.fullmatch(r"0[xX][a-fA-F0-9]{1,32}", text):
+        return int(text, 16)
+    return None
+
+
+def _json(ctx, key, argv):
+    rc, raw = ctx.cmd(key, argv, seconds=4)
+    if not rc:
+        try:
+            value = json.loads(raw)
+            if isinstance(value, dict):
+                return value
+        except ValueError:
+            pass
+    return {}
+
+
+def _get(ctx, path):
+    value = ctx.read(path).strip()
+    return "" if value.lower() in {"unknown", "n/a", "none", "(null)"} else value
+
+
+def _record(ctx, section, device, title, details, evidence, failed, unknown, warnings=()):
+    status = "FAIL" if failed else "UNKNOWN" if unknown else "WARN" if warnings else "PASS"
+    notes = list(failed) + list(warnings)
+    if unknown:
+        notes.append("缺少或无法核实 " + "、".join(unknown))
+    ctx.add(section, device, status, "；".join([title, *notes]), details, evidence)
+
+
+def _pcie(ctx, path):
+    speed = re.match(r"^([0-9]+(?:\.[0-9]+)?)\s*GT/s\b", _get(ctx, path + "/current_link_speed"))
+    width = _number(_get(ctx, path + "/current_link_width"))
+    return {"pcie_gts": float(speed[1]) if speed else None, "pcie_lanes": width}
+
+
+def _namespaces(ctx):
+    # Match Linux namespaces to physical controllers by serial, never by
+    # assuming nvme0 is the system drive or that enumeration order is stable.
+    rc, root = ctx.cmd("io_root", ["findmnt", "-nro", "MAJ:MIN", "-T", "/"], seconds=3)
+    root = root.strip() if not rc and re.fullmatch(r"\d+:\d+", root.strip()) else None
+    doc = _json(ctx, "io_blocks", ["lsblk", "-bJ", "--tree=KNAME", "-o",
+                                   "KNAME,TYPE,SIZE,SERIAL,MAJ:MIN"])
+
+    def contains_root(row):
+        if not root or not isinstance(row, dict):
+            return False
+        children = row.get("children")
+        return (row.get("maj:min") == root or
+                isinstance(children, list) and any(contains_root(c) for c in children))
+
+    disks = {}
+    if not isinstance(doc.get("blockdevices"), list):
+        return disks
+    for row in doc["blockdevices"]:
+        if not isinstance(row, dict):
+            continue
+        name = str(row.get("kname") or "")
+        if row.get("type") == "disk" and re.fullmatch(r"nvme\d+n\d+", name):
+            serial = str(row.get("serial") or "").strip()
+            if not serial:
+                serial = _get(ctx, "/sys/class/block/" + name + "/device/serial")
+            disks[name] = (serial, _number(row.get("size")), contains_root(row))
+    return disks
+
+
+def _storage(ctx):
+    rc, text = ctx.cmd("io_nvme", ["ls", "-1", "/sys/class/nvme"], seconds=3)
+    controllers = sorted(set(re.findall(r"(?m)^nvme[0-9]+$", text))) if not rc else []
+    disks = _namespaces(ctx)
+    roots = [name for name, (_, _, is_root) in disks.items() if is_root]
+    serials = {dev: _get(ctx, "/sys/class/nvme/" + dev + "/serial") for dev in controllers}
+    duplicate = {k for k, n in Counter(serials.values()).items() if k and n > 1}
+    base_logs = ["io_nvme", "io_blocks", "io_root"]
+    failed, unknown = [], []
+    if rc:
+        unknown.append("控制器目录")
+    elif len(controllers) != 3:
+        failed.append("要求三块物理盘")
+    if duplicate:
+        failed.append("控制器序列号重复")
+    if len(disks) != 3 or not all(serials.values()) or set(serials.values()) != {d[0] for d in disks.values()}:
+        unknown.append("三个命名空间与控制器的唯一对应关系")
+    if len(roots) != 1:
+        unknown.append("系统盘归属")
+    _record(ctx, "disk", "inventory", f"NVMe 控制器 {len(controllers)}/3，系统盘应为 1.92 TB",
+            {"controllers": controllers, "namespaces": sorted(disks), "root": roots},
+            base_logs, failed, unknown)
+    for dev in controllers:
+        base = "/sys/class/nvme/" + dev
+        serial = serials[dev]
+        entries = [name for name, d in disks.items() if serial and serial == d[0]]
+        ns = entries[0] if len(entries) == 1 and serial not in duplicate else ""
+        size = disks[ns][1] if ns else None
+        tb = round(size / 1e12, 6) if size is not None else None
+        role = ("system" if ns in roots else "data") if ns and len(roots) == 1 else ""
+        smart_key = "io_smart_" + dev
+        smart = _json(ctx, smart_key, ["nvme", "smart-log", "/dev/" + dev, "-o", "json"])
+        meta = dict(model=_get(ctx, base + "/model"), serial=serial,
+                    firmware=_get(ctx, base + "/firmware_rev"), state=_get(ctx, base + "/state"),
+                    pci=_get(ctx, base + "/address"), namespace=ns, role=role,
+                    capacity_tb=tb, **_pcie(ctx, base + "/device"))
+        for key in ("critical_warning", "media_errors", "percent_used", "power_on_hours",
+                    "unsafe_shutdowns", "num_err_log_entries", "temperature"):
+            meta[key] = _number(smart.get(key))
+        failed = []
+        unknown = [key for key in ("model", "serial", "firmware", "state", "pci", "namespace",
+                                   "role", "capacity_tb", "pcie_gts", "pcie_lanes",
+                                   "critical_warning", "media_errors") if meta[key] in (None, "")]
+        if serial in duplicate:
+            failed.append("序列号重复")
+        if meta["state"] and meta["state"] != "live":
+            failed.append("控制器 " + meta["state"])
+        for key, expected in (("pcie_gts", 32), ("pcie_lanes", 4),
+                              ("critical_warning", 0), ("media_errors", 0)):
+            if meta[key] is not None and meta[key] != expected:
+                failed.append(f"{key}={meta[key]}，预期 {expected}")
+        if role and tb is not None:
+            expected = 1.92 if role == "system" else 3.84
+            if abs(tb - expected) > 0.02:
+                failed.append(f"容量与 {role} {expected} TB 不符")
+        label = f"{meta['model'] or dev} {tb if tb is not None else '?'} TB {role}"
+        _record(ctx, "disk", dev, label, meta, base_logs + [smart_key], failed, unknown)
+
+
+def _pci_identity(ctx, path):
+    # On some kernels the link points to an auxiliary mlx5 device.
+    for name in (path + "/uevent", path + "/../uevent"):
+        fields = dict(line.split("=", 1) for line in _get(ctx, name).splitlines() if "=" in line)
+        addr = fields.get("PCI_SLOT_NAME", "").lower()
+        if re.fullmatch(r"[0-9a-f]{4}:[0-9a-f]{2}:[0-9a-f]{2}\.[0-7]", addr):
+            return addr, fields.get("PCI_ID", "").lower()
+    return "", ""
+
+
+def _role(text):
+    if re.search(r"ConnectX-8\b|15b3:1023\b", text, re.I):
+        return "cx8"
+    if re.search(r"BlueField-3\b|15b3:a2dc\b", text, re.I):
+        return "bf3"
+    return ""
+
+
+def _port(ctx, dev, port, pci_models, serials, links, logs):
+    base = "/sys/class/infiniband/" + dev
+    path = f"{base}/ports/{port}"
+    pci, pci_id = _pci_identity(ctx, base + "/device")
+    model = pci_models.get(pci, "")
+    role = _role(pci_id + " " + model)
+    iface = links.get((dev, port), "")
+    iface_pci = _pci_identity(ctx, "/sys/class/net/" + iface + "/device")[0] if iface else ""
+    rate = re.match(r"^([0-9]+(?:\.[0-9]+)?)\s*Gb/sec\b", _get(ctx, path + "/rate"), re.I)
+    state = _get(ctx, path + "/state")
+    meta = dict(model=model, role=role, pci=pci, pci_id=pci_id, serial=serials.get(pci, ""),
+                firmware=_get(ctx, base + "/fw_ver"), board_id=_get(ctx, base + "/board_id"),
+                node_guid=_get(ctx, base + "/node_guid"), interface=iface, interface_pci=iface_pci,
+                numa_node=_get(ctx, base + "/device/numa_node"), state=state,
+                physical_state=_get(ctx, path + "/phys_state"), link_layer=_get(ctx, path + "/link_layer"),
+                rate_gbps=float(rate[1]) if rate else None, **_pcie(ctx, base + "/device"))
+    counts = {key: _number(_get(ctx, path + "/counters/" + key)) for key in
+              ("link_downed", "port_rcv_errors", "port_xmit_discards", "symbol_error")}
+    counts["fec_uncorrectable"] = None
+    if iface:
+        if counts["link_downed"] is None:
+            counts["link_downed"] = _number(_get(ctx, "/sys/class/net/" + iface + "/carrier_down_count"))
+        key = f"io_stat_{dev}_{port}"
+        rc, raw = ctx.cmd(key, ["ethtool", "-S", iface], seconds=3)
+        logs.append(key)
+        fec = re.search(r"(?m)^\s*(?:rx_uncorrectable_blocks_phy|rx_fec_uncorrectable_blocks):\s*(\d+)\s*$", raw)
+        if not rc and fec:
+            counts["fec_uncorrectable"] = _number(fec[1])
+        if counts["fec_uncorrectable"] is None:
+            key = f"io_fec_{dev}_{port}"
+            rc, raw = ctx.cmd(key, ["ethtool", "-I", "--show-fec", iface], seconds=3)
+            logs.append(key)
+            fec = re.search(r"(?im)^\s*Uncorrectable blocks:\s*([0-9]+)\s*$", raw)
+            if not rc and fec:
+                counts["fec_uncorrectable"] = _number(fec[1])
+    meta["counters"] = counts
+    failed = []
+    unknown = [k for k in ("model", "role", "pci", "firmware", "state", "physical_state",
+                            "interface", "interface_pci", "rate_gbps") if meta[k] in ("", None)]
+    if pci and iface_pci and pci != iface_pci:
+        failed.append("网口与 RDMA 的 PCI 地址不符")
+    if state and not re.fullmatch(r"4:\s*ACTIVE", state, re.I):
+        failed.append("RDMA " + state)
+    physical = meta["physical_state"]
+    if physical and not re.fullmatch(r"5:\s*Link[_ ]?Up", physical, re.I):
+        failed.append("物理链路 " + physical)
+    expected = {"cx8": 800, "bf3": 200}.get(role)
+    if expected and rate and meta["rate_gbps"] != expected:
+        failed.append(f"协商速率应为 {expected} Gb/s")
+    for key in ("link_downed", "port_rcv_errors", "port_xmit_discards", "fec_uncorrectable"):
+        if counts[key] is None:
+            unknown.append(key)
+    history = [f"{key}={value}" for key, value in counts.items() if value]
+    warnings = ["累计计数需复核 " + "，".join(history)] if history else []
+    if not meta["serial"]:
+        unknown.append("网卡序列号")
+    title = f"{model or pci_id or dev} {iface} {rate[1] if rate else '?'} Gb/s"
+    _record(ctx, "network", dev + ":" + port, title, meta, logs, failed, unknown, warnings)
+    return meta
+
+
+def _network(ctx):
+    logs = ["io_pci", "io_rdma", "io_devlink", "io_hca"]
+    rc, raw = ctx.cmd("io_pci", ["lspci", "-Dnn"], seconds=4)
+    pci_models = {}
+    if not rc:
+        for line in raw.splitlines():
+            address, _, name = line.partition(" ")
+            if re.search(r"\[02[0-9a-fA-F]{2}\]", name):
+                pci_models[address.lower()] = name.split(": ", 1)[-1]
+    rc, raw = ctx.cmd("io_rdma", ["rdma", "link", "show"], seconds=4)
+    links = {}
+    if not rc:
+        for match in re.finditer(r"(?m)^link\s+(mlx5_\d+)/(\d+)\s+.*?\bnetdev\s+([a-zA-Z0-9_][a-zA-Z0-9_.-]*)\s*$", raw):
+            links[match[1], match[2]] = match[3]
+    rc, raw = ctx.cmd("io_devlink", ["devlink", "dev", "info"], seconds=4)
+    serials = {}
+    if not rc:
+        for block in re.split(r"(?m)(?=^[^\s])", raw):
+            left = re.match(r"pci/([0-9a-fA-F:.]+):\s", block)
+            serial = re.search(r"(?m)^\s*serial_number\s+(\S+)", block)
+            if left and serial:
+                if serial[1].lower() not in ("none", "unknown", "n/a"):
+                    serials[left[1].lower()] = serial[1]
+    rc, raw = ctx.cmd("io_hca", ["ls", "-1", "/sys/class/infiniband"], seconds=3)
+    devices = sorted(set(re.findall(r"(?m)^mlx5_\d+$", raw))) if not rc else []
+    ports, failed, unknown = [], [], []
+    if rc:
+        unknown.append("RDMA 设备目录")
+    for dev in devices:
+        key = "io_ports_" + dev
+        code, text = ctx.cmd(key, ["ls", "-1", "/sys/class/infiniband/" + dev + "/ports"], seconds=3)
+        indices = set(re.findall(r"(?m)^[1-9]\d*$", text)) if not code else set()
+        if not indices:
+            unknown.append(dev + " 端口清单")
+        for port in sorted(indices):
+            ports.append(_port(ctx, dev, port, pci_models, serials, links, logs + [key]))
+    roles = Counter(p["role"] for p in ports)
+    present = {p["pci"] for p in ports}
+    for addr, model in pci_models.items():
+        if _role(model) and addr not in present:
+            unknown.append(addr + " 缺少 RDMA 对应端口")
+            ctx.add("network", addr, "UNKNOWN", "PCI 网卡未映射到 RDMA 端口",
+                    {"model": model, "pci": addr, "serial": serials.get(addr, "")}, logs)
+    cx = {p["pci"] for p in ports if p["role"] == "cx8" and p["pci"]}
+    interfaces = [p["interface"] for p in ports if p["interface"] and p["role"]]
+    if len(set(interfaces)) != len(interfaces):
+        failed.append("不同端口绑定相同接口")
+    cx_serials = [p["serial"] for p in ports if p["role"] == "cx8" and p["serial"]]
+    if len(set(cx_serials)) != len(cx_serials):
+        failed.append("CX-8 物理序列号重复")
+    bf_serials = {p["serial"] for p in ports if p["role"] == "bf3" and p["serial"]}
+    if len(bf_serials) > 1:
+        unknown.append("BF3 双端口是否归属于同一张 DPU")
+    if len(cx) != 4 or roles["cx8"] != 4 or roles["bf3"] != 2:
+        if not unknown and not roles[""]:
+            failed.append("要求四个独立 CX-8 设备和两个 BF3 端口")
+        else:
+            unknown.append("网卡与端口覆盖")
+    if roles[""] or len(interfaces) != 6:
+        unknown.append("全部端口绑定")
+    _record(ctx, "network", "inventory", f"CX-8 设备 {len(cx)}/4，BF3 端口 {roles['bf3']}/2",
+            {"cx8_devices": sorted(cx), "bf3_ports": roles["bf3"], "interfaces": interfaces},
+            logs, failed, unknown)
+
+
+def collect(ctx):
+    _storage(ctx)
+    _network(ctx)
