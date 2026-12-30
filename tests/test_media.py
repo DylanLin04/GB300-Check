@@ -1,9 +1,12 @@
 """Synthetic release fixtures, with no reads from the running site configuration."""
 import hashlib
+import json
 from pathlib import Path
+import subprocess
 import tarfile
 from tempfile import TemporaryDirectory
 import unittest
+from unittest.mock import patch
 
 from gb300 import media
 
@@ -18,6 +21,67 @@ class OfflineMedia(unittest.TestCase):
             file = self.root / name
             file.parent.mkdir(parents=True, exist_ok=True)
             file.write_text(name, encoding="utf-8")
+        self.lock = self.root / "configs/apt_arm64.json"
+        self.real = media.packages()
+        records = []
+        for item in self.real.values():
+            body = item["name"].encode()
+            records.append(dict(item, size=len(body), sha256=hashlib.sha256(body).hexdigest()))
+            file = self.root / media.CACHE / Path(item["path"]).name
+            file.parent.mkdir(parents=True, exist_ok=True)
+            file.write_bytes(body)
+        self.lock.write_text(json.dumps(records))
+        for stub in (patch.object(media, "LOCK", self.lock),
+                     patch.object(media.subprocess, "run", side_effect=AssertionError("离线测试禁止联网"))):
+            stub.start()
+            self.addCleanup(stub.stop)
+
+    def test_release_arch_and_no_unnecessary_software(self):
+        self.assertEqual({r["arch"] for r in self.real.values()}, {"arm64", "all"})
+        nv = [r for r in self.real.values() if r["url"].startswith(media.SOURCES["nvidia"])]
+        self.assertEqual([r["name"] for r in nv], ["libnccl2"])
+        self.assertIn("/ubuntu2404/sbsa/", nv[0]["url"])
+        self.assertFalse({"fio", "stress-ng", "iperf3", "docker.io"} & {r["name"] for r in self.real.values()})
+        original = json.loads(self.lock.read_text())
+        for change in ({"arch": "amd64"}, {"path": "ubuntu/../escape.deb"}, {"sha256": "0"}):
+            self.lock.write_text(json.dumps([dict(original[0], **change), *original[1:]]))
+            with self.assertRaises(ValueError):
+                media.packages()
+
+    def test_download_reuses_cache_and_rejects_bad_files(self):
+        name, info = next(iter(media.packages().items()))
+        file = self.root / name
+        file.write_bytes(b"damaged")
+        def fetch(cmd):
+            self.assertEqual(cmd[-1], info["url"])
+            Path(cmd[cmd.index("--output")+1]).write_bytes(info["name"].encode())
+            return subprocess.CompletedProcess(cmd, 0)
+        with patch.object(media.subprocess, "run", side_effect=fetch) as download:
+            media.download(self.root)
+            download.assert_called_once()
+        self.assertEqual(media.verify_tree(self.root), len(self.real))
+        file.write_bytes(b"bad")
+        with self.assertRaises(ValueError):
+            media.verify_tree(self.root)
+        with patch.object(media.subprocess, "run", return_value=subprocess.CompletedProcess([], 0)), \
+                self.assertRaises(ValueError):
+            media.prepare(self.root)
+        self.assertFalse((self.folder/media.BUNDLE).exists())
+        file.unlink()
+        file.symlink_to(self.lock)
+        with self.assertRaises(ValueError):
+            media.download(self.root)
+
+    def test_outer_hash_cannot_hide_invalid_deb(self):
+        path = media.prepare(self.root)
+        with tarfile.open(path, "r:") as archive:
+            start = archive.getmember(media.PREFIX + next(iter(self.real))).offset_data
+        with path.open("r+b") as stream:
+            stream.seek(start)
+            stream.write(b"x")
+        path.with_suffix(".tar.sha256").write_text(media._checksum(path))
+        with self.assertRaises(ValueError):
+            media.verify(path)
 
     def test_prepare_and_check_bundle(self):
         for name in ("configs/hosts.txt", "configs/site.json", "configs/rack_devices.json",
@@ -27,7 +91,8 @@ class OfflineMedia(unittest.TestCase):
         self.assertEqual(path, self.folder / "gb300-check-offline.tar")
         self.assertEqual(media.verify(self.folder), path)
         with tarfile.open(path, "r:") as archive:
-            self.assertCountEqual(archive.getnames(), ["gb300-check/" + name for name in media.FILES])
+            self.assertCountEqual(archive.getnames(), ["gb300-check/" + name
+                                  for name in (*media.FILES, media.SUMS, *self.real)])
             self.assertEqual(archive.getmember("gb300-check/run_gb300.sh").mode, 0o755)
         data = path.read_bytes()
         self.assertNotIn(b"synthetic-local-only", data)
