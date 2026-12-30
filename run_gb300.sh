@@ -12,27 +12,22 @@ forward_usage() {
   --finish 测试编号
 --run 可选 01、02 或 01,02。仅 --start 和 --run 可在末尾加
 --functional --attended，之后可加 --trays T01,T03 或 --trays T01-T17。
-SSH_USER=root 与 GB300_SUDO=1 二选一，仅影响 T01 访问托盘的权限。
+用同一普通账号执行，入口命令前不加 sudo。
 跳板机登录 T01 用 SSH 别名中配置的账号。请先核对并保存主机指纹。
 USAGE
   exit 2
 }
 
 forward_to_t01() {
-  local LC_ALL=C target=${1-} privilege='' tray='T(0[1-9]|1[0-8])' prev='' item
+  local LC_ALL=C target=${1-} tray='T(0[1-9]|1[0-8])' prev='' item
   local -a slots
   [[ "$target" =~ ^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,252}$ ]] || forward_usage
   shift
-  case "${SSH_USER-}:${GB300_SUDO-}" in
-    :) ;;
-    root:) privilege=' SSH_USER=root' ;;
-    :1) privilege=' GB300_SUDO=1' ;;
-    *) forward_usage ;;
-  esac
+  # Do not forward login or privilege overrides from a previous session.
   unset SSH_USER GB300_SUDO HOSTS_FILE ACCEPT_CONFIG RACK_DEVICES REPORT_DIR
   # OpenSSH hands a single command to the remote shell. Rebuild it only from
   # fixed tokens and individually validated numbers. Never accept paths.
-  local command="exec env -u SSH_USER -u GB300_SUDO$privilege bash /opt/gb300-check/run_gb300.sh"
+  local command="exec env -u SSH_USER -u GB300_SUDO bash /opt/gb300-check/run_gb300.sh"
   case "${1-}" in
     --deploy)
       [[ $# == 2 && "$2" == --powered-safe ]] || forward_usage
@@ -85,7 +80,7 @@ if (( $# == 0 )); then
   if [[ ! -t 0 ]]; then run_module --help; fi
   cat <<'MENU'
 NVIDIA GB300 NVL72 整柜检查
-现场只登录 T01，由 T01 统一调度全部 18 台计算托盘。
+用普通账号登录 T01，由 T01 统一调度全部 18 台计算托盘。
 
   联网电脑    1. 下载 ARM64 软件，制作整柜离线包
   现场 T01    2. 预检 18 台主机的环境和工具，不安装软件
