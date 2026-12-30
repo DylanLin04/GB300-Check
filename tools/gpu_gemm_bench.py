@@ -81,7 +81,8 @@ def _check(rc, fn, args):
             scope = "cuda" if fn.__name__ == "cuInit" else "matrix"
             if rc == 800:
                 raise MissingCapability(scope, "permission", f"权限不足，{msg}")
-            if rc == 801 or (scope == "matrix" and rc in (209, 221, 222)):
+            if (rc == 801 or (scope == "cuda" and rc in (34, 35, 803, 804))
+                    or (scope == "matrix" and rc in (209, 218, 221, 222))):
                 raise MissingCapability(scope, "unsupported", f"当前 CUDA 环境不支持该操作，{msg}")
         if fn.__name__.startswith("cu") and rc in (34, 35, 100, 101, 209, 218, 221, 222, 801, 803, 804):
             raise Unavailable(msg)
@@ -98,6 +99,10 @@ def _load(name, specs):
             raise MissingCapability(scope, "permission", f"权限不足，无法加载 {name} 或其依赖库") from exc
         if isinstance(exc, FileNotFoundError) or "No such file or directory" in str(exc):
             raise MissingCapability(scope, "missing_tool", f"未找到 {name} 或其依赖库，不支持该操作") from exc
+        version_error = re.search(
+            r"(?:^|: )version [`'][A-Za-z0-9_.+-]+' not found \(required by [^()\r\n]+\)\Z", str(exc))
+        if version_error or any(issue in str(exc) for issue in ("invalid ELF header", "wrong ELF class", "undefined symbol")):
+            raise MissingCapability(scope, "unsupported", f"{name} 格式不正确或依赖版本不兼容") from exc
         raise Unavailable(f"{name} 加载异常") from exc
     for func, signature in specs.items():
         try:
@@ -194,7 +199,7 @@ def _run(mode, ids):
     if prior is not None and not set(ids).issubset(prior.split(",")):
         raise Unavailable("不覆盖已有 CUDA 设备限制")
     os.environ.update(CUDA_VISIBLE_DEVICES=",".join(ids), CUDA_CACHE_DISABLE="1", NCCL_DEBUG="WARN",
-                      NCCL_ALGO="Ring", NCCL_PROTO="Simple", NCCL_MIN_NCHANNELS="1",
+                      NCCL_DEBUG_FILE="/dev/stderr", NCCL_ALGO="Ring", NCCL_PROTO="Simple", NCCL_MIN_NCHANNELS="1",
                       NCCL_MAX_NCHANNELS="1", NCCL_IB_DISABLE="1", NCCL_SOCKET_IFNAME="=lo",
                       NCCL_MNNVL_ENABLE="0", NCCL_NVLS_ENABLE="0")
     cuda = _load("libcuda.so.1", DRIVER | MATRIX if mode == "matrix" else DRIVER)
