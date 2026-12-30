@@ -171,20 +171,26 @@ def _csv(path, header, values):
             writer.writerow([_csv_cell(field) if isinstance(field, str) else field for field in row])
 
 
-def _module_report(dest, key, doc, rows):
-    status = report_gen.module_status(rows)
+def _module_report(dest, key, doc, rows, pairs=None):
+    gaps = pairs.gaps if pairs else {}
+    status = report_gen.module_status(rows, bool(gaps))
     counts = Counter(_status(r) for r in rows)
     by_tray = defaultdict(list)
     metrics, details = [], []
+    pair_fields = ("pair_id", "peer_tray", "peer_device", "role", "transport", "bytes", "verified")
     units = {"_mib": "MiB", "_gib": "GiB", "_c": "°C", "_w": "W", "_tb": "TB",
-             "_gts": "GT/s", "_gbps": "Gb/s", "page_size": "B"}
+             "_gts": "GT/s", "_gbps": "Gb/s", "page_size": "B", "bytes": "B"}
     addresses = {f"T{i:02d}": h for i, h in enumerate(doc.get("hosts", []), 1)}
     for r in rows:
         tray = r["tray"]
         by_tray[tray].append(r)
         host = addresses.get(tray) or tray
-        details.append((tray, host, r["section"], r["device"], _status(r), r["summary"],
-                        ", ".join(r.get("evidence", []))))
+        detail = (tray, host, r["section"], r["device"], _status(r), r["summary"],
+                  ", ".join(r.get("evidence", [])))
+        if pairs:
+            d = r["details"]
+            detail += tuple(d.get(name) for name in pair_fields)
+        details.append(detail)
         for name, value in r["details"].items():
             if type(value) not in (int, float):
                 continue
@@ -193,20 +199,30 @@ def _module_report(dest, key, doc, rows):
             unit = next((u for suffix, u in units.items() if name.endswith(suffix)), "")
             metrics.append((r["section"], host, r["device"], name, value, unit, _status(r),
                             r["summary"], doc.get("started")))
-    trays = {t: report_gen.module_status(records) for t, records in sorted(by_tray.items())}
+    trays = {t: report_gen.module_status(records, t in gaps) for t, records in sorted(by_tray.items())}
     title = specs.module_title(key)
     summary = dict(run=dest.name, module=key, module_title=title, session_id=_id(dest.parent),
                    started=doc.get("started"), finished=doc.get("finished"), scope=doc.get("scope"),
                    status=status, trays=trays, counts=counts, results=rows)
+    header = ("tray", "host", "category", "item", "status", "detail", "evidence")
+    if pairs:
+        header += pair_fields
+        summary["pair_coverage"] = dict(passed_pairs=sum(pairs.passed.values()) // 2,
+                                        passed_by_tray={t: pairs.passed[t] for t in pairs.seen}, gaps=gaps)
     save(dest / "run_data.json", summary)
-    _csv(dest / "check_details.csv", ("tray", "host", "category", "item", "status", "detail", "evidence"), details)
+    _csv(dest / "check_details.csv", header, details)
     _csv(dest / "metrics.csv", ("category", "host", "entity", "name", "value", "unit", "status", "note", "at"),
          metrics)
     lines = [f"{dest.name}  {title}  {status}",
              "  ".join(f"{s}={counts[s]}" for s in report_gen.LEVELS),
-             "  ".join(f"{t}={s}" for t, s in trays.items()), "", "[明细]"]
-    lines.extend("  ".join(str(v) for v in (t, sec, dev, state, note))
-                 for t, host, sec, dev, state, note, evidence in details)
+             "  ".join(f"{t}={s}" for t, s in trays.items())]
+    if pairs:
+        lines += [pairs.summary(), *gaps.values()]
+    lines += ["", "[明细]"]
+    for tray, _, section, device, state, note, _, *extra in details:
+        if extra and extra[1]:
+            note = f"对端 {extra[1]} {extra[2] or ''}  {note}"
+        lines.append(f"{tray}  {section}  {device}  {state}  {note}")
     (dest / "summary_report.txt").write_text("\n".join(lines) + "\n", encoding="utf-8")
 
 
@@ -226,10 +242,11 @@ def _generate(folder, doc):
     with tempfile.TemporaryDirectory(dir=folder) as tmp:
         stage = Path(tmp) / folder.name
         status = report_gen.write_report(stage, doc)
+        pairs = report_gen.pair_stats(doc)
         for key, prefix in modules.items():
             dest = stage / prefix
             dest.mkdir(mode=0o700)
-            _module_report(dest, key, doc, grouped[key])
+            _module_report(dest, key, doc, grouped[key], pairs.get(key))
             if key == "00_env":
                 for src, name in zip(report_gen.output_names(stage)[2:5], INVENTORY):
                     shutil.copyfile(stage / src, dest / name)
