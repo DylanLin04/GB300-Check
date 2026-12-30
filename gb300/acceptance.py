@@ -1,7 +1,7 @@
 """NVIDIA GB300 NVL72 rack controller. Capture once and share evidence between modules."""
 import argparse
 from concurrent.futures import ThreadPoolExecutor
-from datetime import datetime
+from datetime import datetime, timezone
 import getpass
 import json
 import os
@@ -10,6 +10,7 @@ import re
 import shlex
 import sys
 
+from . import disks, snapshot as exports
 from . import deploy, media, power, preflight, rack as management, redfish, report_gen, session, specs
 from .worker import Context, stamp
 
@@ -32,6 +33,17 @@ def normalize_ids(text):
     return result
 
 
+def tray_ids(text):
+    slots = preflight.TRAYS
+    parts = text.split("-")
+    if len(parts) == 2 and all(s in slots for s in parts) and parts[0] < parts[1]:
+        return slots[slots.index(parts[0]):slots.index(parts[1]) + 1]
+    names = tuple(text.split(","))
+    if not all(s in slots for s in names) or names != tuple(sorted(set(names))):
+        raise argparse.ArgumentTypeError("托盘编号须在 T01 到 T18 之间，按顺序填写且不能重复")
+    return names
+
+
 def parse(argv):
     p = argparse.ArgumentParser(
         prog="bash run_gb300.sh", allow_abbrev=False, add_help=False,
@@ -40,6 +52,8 @@ def parse(argv):
         description="""GB300 NVL72 整柜配置检查与单次功能验证
 
 现场只登录第一台计算托盘（T01）。主机检查直接在 Linux 裸机运行，无需容器镜像。
+完整清点请使用已获准的远端 root 权限。详见手册的“账号和内网”。
+也可在管理机执行 bash run_gb300.sh --via-t01 T01的SSH别名 操作，将检查交给 T01。
   bash run_gb300.sh --prepare                  联网电脑下载 ARM64 软件，制作离线包
   bash run_gb300.sh --deploy --powered-safe    T01 预检 18 台主机，无安装动作
   bash run_gb300.sh --start --powered-safe     T01 只读清点整柜，记下测试编号
@@ -57,6 +71,7 @@ def parse(argv):
     mode.add_argument("--prepare", action="store_true", help="下载并校验 Ubuntu 24.04 ARM64 软件，生成整柜离线包")
     mode.add_argument("--check-bundle", type=Path, nargs="?", const=REPO_ROOT.parent, metavar="DIR",
                       help="核对离线包和 SHA256，默认在程序目录的上一级查找")
+    mode.add_argument("--build-snapshot", type=Path, metavar="DIR", help="将现场分项导出合并为机柜快照，目标由 --snapshot 指定")
     mode.add_argument("--deploy", "--check", action="store_true",
                       help="检查配置。加 --powered-safe 才会检查 18 台主机的工具")
     mode.add_argument("--check-local", action="store_true", help="核对本机 Python、程序和已解压的离线软件")
@@ -75,7 +90,8 @@ def parse(argv):
     deploy_mode.add_argument("--check-only", action="store_true", help="与 --deploy 一起使用，仅预检")
     deploy_mode.add_argument("--plan-tools", action="store_true", help="配合 --deploy --powered-safe，在 18 台上预演补装，不安装")
     deploy_mode.add_argument("--install-tools", action="store_true", help="配合 --deploy --powered-safe，按管理员授权逐台离线补装")
-    config.add_argument("--snapshot", type=Path, help="机柜管理快照，默认 configs/rack_devices.json")
+    config.add_argument("--snapshot", type=Path, help="机柜管理快照或分项导出目录，默认 configs/rack_devices.json")
+    config.add_argument("--export-bmc", type=Path, metavar="FILE", help="带外查询后另存 BMC 与 FRU 实采数据，供分项合并")
     config.add_argument("--redfish", type=Path, metavar="URL_FILE", help="只读查询 BMC，按托盘顺序提供 18 个 HTTPS 地址")
     config.add_argument("--ca-file", help="与 --redfish 一起使用，指定受信任的 CA 证书")
     config.add_argument("--site", type=Path, help="现场配置，默认 configs/site.json")
@@ -87,7 +103,18 @@ def parse(argv):
     host.add_argument("--functional", action="store_true", help="整柜只读清点后，满足条件才做单次功能验证")
     host.add_argument("--attended", action="store_true",
                       help="与 --functional 同用，确认符合厂商要求、联锁有效、\n全程有人监护")
+    host.add_argument("--trays", type=tray_ids, metavar="T01,T03", help="只对指定托盘做单次验证，可用 T01-T17。仍核对整柜安全条件")
     a = p.parse_args(argv)
+    if a.trays and not a.functional:
+        p.error("--trays 仅适用于已获准的单次功能验证")
+    if a.export_bmc and not (a.management and a.redfish):
+        p.error("--export-bmc 只可用于 --management --redfish")
+    if a.build_snapshot:
+        if any((a.hosts, a.site, a.redfish, a.ca_file, a.powered_safe, a.functional, a.attended,
+                a.check_only, a.plan_tools, a.install_tools)) or not a.build_snapshot.is_dir():
+            p.error("--build-snapshot 需要分项导出目录，只能搭配 --snapshot 指定新文件")
+        a.snapshot = a.snapshot or REPO_ROOT / "configs/rack_devices.json"
+        return a
     a.modules = list(a.run or a.module or MODULES)
     if a.check_only and not a.deploy:
         p.error("--check-only 仅可与 --deploy 一起使用")
@@ -113,7 +140,7 @@ def parse(argv):
         if name == "hosts" and a.local:
             continue
         default = Path(os.environ.get(env, REPO_ROOT / "configs" / filename))
-        if getattr(a, name) is None and default.is_file():
+        if getattr(a, name) is None and (default.is_file() or (name == "snapshot" and default.is_dir())):
             setattr(a, name, default)
     if a.management and not (a.snapshot or a.redfish):
         p.error("找不到机柜管理快照。请填好 configs/rack_devices.json，或用 --snapshot 指定快照文件。"
@@ -146,7 +173,7 @@ def _safe_json(path):
 
 def site_file(path):
     site = _safe_json(path)
-    types = dict(rack_id=str, power_modules=list, firmware=dict, manual_evidence=dict,
+    types = dict(imex_hosts=list, port_rules=list, rack_id=str, power_modules=list, firmware=dict, manual_evidence=dict,
                  ranges=dict, network=list, expected=list)
     if any(k not in types or not isinstance(v,types[k]) for k,v in site.items()):
         raise ValueError("请使用新站点模板，配置键或类型无效")
@@ -157,6 +184,12 @@ def site_file(path):
               isinstance(rule.get(k),str) and rule[k] for k in ("section","device","field")) or (
               type(rule.get("value")) not in (int,float,str) or rule["value"]==""):
             raise ValueError("expected 需要有效托盘、检查类别、设备、字段和预期值")
+    imex = site.get("imex_hosts")
+    if imex and (not all(isinstance(h, str) and h.strip() == h and h and not h.startswith("#") and
+                         not any(c.isspace() for c in h) for h in imex)
+                 or deploy.hosts_from("\n".join(imex)) != imex):
+        raise ValueError("imex_hosts 按 T01 到 T18 填写 18 个不同的 IMEX 节点地址")
+    disks.port_rules(site.get("port_rules", []), "T01")
     preflight.pairs(site.get("network"),0)
     return site
 
@@ -193,17 +226,16 @@ def _save_tray(folder, data):
     session.save(folder/"raw"/(data["tray"]+".json"),raw)
 
 
-def _snapshot_gate(path, previous, rack, site, trays, record):
+def _snapshot_gate(path, previous, rack, site, trays, record, modules=None, offline=()):
     """Recheck the site's own export. Never manufacture a new timestamp or renew a stale reading."""
     try:
-        if path.is_symlink() or not path.is_file():
-            raise ValueError
-        before = path.stat()
-        current = _safe_json(path)
-        after = path.stat()
-        if (path.is_symlink() or before.st_ino != after.st_ino or before.st_dev != after.st_dev
-                or before.st_mtime_ns != after.st_mtime_ns or before.st_size != after.st_size):
-            raise ValueError
+        if len(rack.raw["active_snapshots"]) == 1:
+            if "source_times" in previous:
+                exports.validate_times(None, previous)
+            initial = datetime.fromisoformat(previous["captured_at"].replace("Z", "+00:00"))
+            if not 0 <= (rack.initial_time - initial).total_seconds() <= 258:
+                return previous, "UNKNOWN", "开始清点时的管理快照超前、已过期或剩余时间不足"
+        current = exports.read(path, _safe_json)
         json.dumps(current, ensure_ascii=False, allow_nan=False).encode("utf-8")
         # Compare JSON types as well as values (True == 1 in Python).
         def encoded(data, key):
@@ -211,6 +243,8 @@ def _snapshot_gate(path, previous, rack, site, trays, record):
 
         changed = sorted(k for k in current.keys() | previous.keys() if encoded(current, k) != encoded(previous, k))
         record.update(captured_at=current.get("captured_at"), rack_w=current.get("rack_w"), changed=changed)
+        if "source_times" in current:
+            record["source_times"] = current["source_times"]
         if changed:
             fresh = Context("RACK", "", rack.hosts)
             management.collect(fresh, current, site)
@@ -218,37 +252,54 @@ def _snapshot_gate(path, previous, rack, site, trays, record):
             if errors:
                 record["faults"] = [{k: r[k] for k in ("device", "summary", "details")} for r in errors]
                 return previous, "FAIL", "管理快照复核异常，" + errors[0]["summary"]
-            frozen = [k for k in changed if k not in ("captured_at", "rack_w")]
+            frozen = [k for k in changed if k not in ("captured_at", "rack_w", "source_times")]
             if frozen:
                 record["changed_values"] = {k: current.get(k) for k in frozen if k in previous}
                 if current.get("operation_permitted") is False:
                     return previous, "SKIP", "现场已撤销运行许可"
                 return previous, "UNKNOWN", "管理快照中的固定字段发生变化，" + "、".join(frozen)
-            old_time = datetime.fromisoformat(previous["captured_at"].replace("Z", "+00:00"))
-            new_time = datetime.fromisoformat(current["captured_at"].replace("Z", "+00:00"))
-            if not old_time.tzinfo or not new_time.tzinfo or new_time <= old_time:
-                return previous, "UNKNOWN", "管理快照更新后采集时间未严格递增或缺少时区"
-            if (datetime.fromisoformat(rack.started) - old_time).total_seconds() > 258:
-                return previous, "UNKNOWN", "开始清点时的管理快照已过期或剩余时间不足"
+            if "source_times" in previous or "source_times" in current:
+                exports.validate_times(previous, current)
+            else:
+                old_time = datetime.fromisoformat(previous["captured_at"].replace("Z", "+00:00"))
+                new_time = datetime.fromisoformat(current["captured_at"].replace("Z", "+00:00"))
+                if not old_time.tzinfo or not new_time.tzinfo or new_time <= old_time:
+                    return previous, "UNKNOWN", "管理快照更新后采集时间未严格递增或缺少时区"
             # New power readings must also pass the original limits. Preserve the
             # initial rack findings (including identity and host coverage) below.
-            reason = preflight.active_reason(fresh, current, trays)
+            reason = preflight.active_reason(fresh, current, trays, modules, offline)
             if reason:
                 return previous, "UNKNOWN", reason
-        reason = preflight.active_reason(rack, current, trays)
+        reason = preflight.active_reason(rack, current, trays, modules, offline)
         return current, "UNKNOWN" if reason else "PASS", reason
     except (OSError, ValueError, TypeError, KeyError, AttributeError, OverflowError, RecursionError) as exc:
         record["error"] = type(exc).__name__
         return previous, "UNKNOWN", "管理快照无法安全读取或核实，停止主动验证"
 
 
-def _active(trays, rack, snapshot, site, folder, args):
+def _maintenance(args, hosts, snapshot, rack):
+    # Only an explicit scope plus a complete, verified BMC inventory permits
+    # omission. Never infer OFF from an SSH timeout or from missing data.
+    if not args.trays or not any(r["section"] == "management" and r["device"] == "bmc"
+                                 and r["status"] == "PASS" for r in rack.rows):
+        return ()
+    powered_off = {item["host"] for item in snapshot["bmc"] if item["power_state"] == "OFF"}
+    return tuple(slot for slot, host in zip(preflight.TRAYS, hosts)
+                 if slot != "T01" and slot not in args.trays and host in powered_off)
+
+
+def _active(trays, rack, snapshot, site, folder, args, offline=()):
     stop = "" if args.functional else "本次仅采集配置和只读状态"
     for i, tray in enumerate(trays):
+        if args.trays and tray["tray"] not in args.trays:
+            note = "BMC 确认关机，未访问该托盘" if tray["tray"] in offline else "不在本次指定的功能范围内"
+            tray["rows"].append(dict(tray=tray["tray"], section="function", device="主动检查",
+                                     summary=note, status="SKIP", details={}, evidence=[]))
+            continue
         if not stop:
             record = {"checked_at": stamp()}
             rack.raw.setdefault("active_snapshots", {})[tray["tray"]] = record
-            snapshot, status, stop = _snapshot_gate(args.snapshot, snapshot, rack, site, trays, record)
+            snapshot, status, stop = _snapshot_gate(args.snapshot, snapshot, rack, site, trays, record, args.modules, offline)
             record.update(status=status, reason=stop)
             if stop:
                 stop = tray["tray"] + " " + stop
@@ -259,7 +310,8 @@ def _active(trays, rack, snapshot, site, folder, args):
                                      summary=stop, status="SKIP", details={}, evidence=[]))
             continue
         print(tray["tray"], "单次功能验证", flush=True)
-        plan = preflight.plan(tray, site, i)
+        peer = trays[i ^ 1] if not args.trays or preflight.TRAYS[i ^ 1] in args.trays else None
+        plan = preflight.plan(tray, site, i, peer=peer)
         plan["modules"] = args.modules
         response = deploy.fetch(i, rack.hosts, active=plan)
         tray["rows"].extend(response["rows"])
@@ -312,12 +364,16 @@ def rack_progress(trays, functional):
 
 def collect(args):
     site = site_file(args.site)
-    snapshot = _safe_json(args.snapshot)
+    snapshot = exports.read(args.snapshot, _safe_json)
     scope = "management" if args.management else "local" if args.local else "rack"
     hosts = ["localhost"] if args.local else (hosts_file(args.hosts or Path("configs/hosts.txt"))
                                                if args.rack or args.hosts else [])
     if args.rack and not sys.platform.startswith("linux"):
         raise ValueError("整柜检查请从已就绪的 Linux T01 执行")
+    if args.export_bmc and (not hosts or not management._text(site.get("rack_id"))):
+        raise ValueError("导出 bmc.json 需要主机清单及 site.json 中的机柜编号")
+    if args.export_bmc and (args.export_bmc.exists() or args.export_bmc.is_symlink() or not args.export_bmc.parent.is_dir()):
+        raise ValueError("请为 --export-bmc 指定已有目录中的新文件")
     now = datetime.now()
     when = now.strftime("%Y%m%d_%H%M%S")
     folder = (args.output / ("session_" + when)).resolve()
@@ -329,6 +385,7 @@ def collect(args):
     print("本次测试编号", number)
     print("会话目录", folder, flush=True)
     rack = Context("RACK", "", hosts)
+    rack.initial_time = datetime.now(timezone.utc)
     rack.raw.update(management=snapshot, baseline=site, specs=specs.load_specs())
     management.collect(rack, snapshot, site)
     trays = []
@@ -340,7 +397,8 @@ def collect(args):
         if args.redfish:
             print("只读查询 18 个 BMC，不登录计算托盘。请在本终端输入只读账号。", flush=True)
             for data in _bmc(args.redfish, hosts, args.ca_file):
-                preflight.compare(data["rows"], {"expected": site.get("expected", [])}, data["tray"])
+                rules = [r for r in site.get("expected", []) if r["section"] == "redfish"]
+                preflight.compare(data["rows"], {"expected": rules}, data["tray"])
                 _save_tray(folder, data)
                 trays.append(data)
         else:
@@ -352,30 +410,52 @@ def collect(args):
         else:
             print("从 T01 只读清点 18 台主机。", "通过安全检查后，按托盘依次做单次功能验证。"
                   if args.functional else "本次不执行主动功能验证。", flush=True)
+        offline = _maintenance(args, hosts, snapshot, rack)
+        if args.trays:
+            rack.raw["selection"] = {"trays": args.trays, "off": offline}
+            print("本次功能范围", "、".join(args.trays), "，关机未访问", "、".join(offline) or "无", flush=True)
+
+        def inspect(i):
+            slot = preflight.TRAYS[i]
+            if slot in offline:
+                ctx = Context(slot, hosts[i], hosts)
+                ctx.add("host", "maintenance", "SKIP", "未选且 BMC 记录为 OFF，未通过 SSH 访问")
+                return ctx.finish()
+            opts = {}
+            if site.get("port_rules"):
+                opts["port_rules"] = disks.port_rules(site["port_rules"], slot)
+            if args.rack and (site.get("imex_hosts") or offline):
+                nodes = dict(zip(preflight.TRAYS, site.get("imex_hosts") or hosts))
+                opts["imex_hosts"] = [h for t, h in nodes.items() if t not in offline]
+                opts["imex_off"] = [nodes[t] for t in offline]
+            return deploy.fetch(i, hosts, args.local, **opts)
+
         with ThreadPoolExecutor(max_workers=3) as pool:
-            for data in pool.map(lambda i: deploy.fetch(i, hosts, args.local), range(len(hosts))):
+            for data in pool.map(inspect, range(len(hosts))):
                 print(data["tray"], "只读记录", len(data["rows"]), flush=True)
                 preflight.compare(data["rows"], site, data["tray"])
                 _save_tray(folder, data)
                 trays.append(data)
         if args.rack:
-            preflight.coverage(rack, trays)
+            preflight.coverage(rack, trays, offline)
             own = rack.read("/proc/sys/kernel/random/boot_id").strip()
             first = preflight.index_rows(trays[0]["rows"]).get(("host", "boot_id"), {})
             remote = first.get("details", {}).get("boot")
             state = "UNKNOWN" if not own or not remote else "PASS" if own == remote else "FAIL"
             rack.add("rack", "T01", state, {"PASS": "主控与首行相符", "FAIL": "主控与首行启动标识不符",
                                             "UNKNOWN": "缺少启动标识，无法确认主控为 T01"}[state])
-        _active(trays, rack, snapshot, site, folder, args)
+        _active(trays, rack, snapshot, site, folder, args, offline)
         if args.rack:
             rack_progress(trays, args.functional)
     _save_tray(folder, rack.finish())
     doc = dict(version=1, scope=scope, hosts=hosts, started=rack.started, finished=stamp(),
-               active=args.functional, modules=args.modules,
+               active=args.functional, modules=args.modules, selected_trays=args.trays,
                rack_id=site.get("rack_id") or snapshot.get("rack_id") or "",
                rows=rack.rows + [r for data in trays for r in data["rows"]])
     status = session.finalize(folder, doc)
     show_result(folder, status)
+    if args.export_bmc:
+        write_export(args.export_bmc, exports.bmc_export(site["rack_id"], trays))
     summary = report_gen.skip_summary(doc["rows"])
     if summary:
         print("已跳过", summary)
@@ -414,7 +494,7 @@ def check(args):
             print("当前只有源码。请在联网电脑执行 --prepare 制作整柜离线包。")
         return 0
     hosts = hosts_file(args.hosts) if args.hosts else []
-    site, snapshot = site_file(args.site), _safe_json(args.snapshot)
+    site, snapshot = site_file(args.site), exports.read(args.snapshot, _safe_json)
     print("托盘清单", len(hosts), "站点配置", "已读取" if args.site else "未提供",
           "管理快照", "已读取" if args.snapshot else "未提供")
     if not args.powered_safe:
@@ -448,6 +528,17 @@ def check(args):
     return deploy.check_tools(hosts)
 
 
+def write_export(path, data):
+    # Publish only complete JSON, without overwriting an existing site export.
+    import tempfile
+    with tempfile.TemporaryDirectory(dir=path.parent) as folder:
+        temp = Path(folder) / "export.json"
+        session.save(temp, data)
+        os.link(temp, path)
+    print("已生成", path, "，采集时间", data["captured_at"])
+    print("请按原始导出核对缺项和告警。文件生成不代表允许执行功能验证。")
+
+
 def main(argv=None):
     os.umask(0o077)
     args = parse(argv)
@@ -462,6 +553,12 @@ def main(argv=None):
                 print(f"{key}    {script:<24}{title:<{width}}{specs.module_dir_prefix(module)}")
             print("\n示例  bash run_gb300.sh --run 00,03")
             print("选中的模块共用一次只读清点。默认只读本地管理快照，不登录主机。")
+            return 0
+        if args.build_snapshot:
+            data = exports.read(args.build_snapshot, _safe_json)
+            write_export(args.snapshot, data)
+            for role in management.ROLES:
+                print(role, len(data[role]), "条")
             return 0
         if args.prepare:
             path = media.prepare(REPO_ROOT)
