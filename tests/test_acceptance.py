@@ -42,7 +42,7 @@ class CliTest(unittest.TestCase):
     def test_invalid_flags_never_enter_collection(self):
         flags = ["--functional", "--attended"]
         cases = [
-            ["--deploy", "--install-tools"], ["--deploy", "--plan-tools"],
+            ["--install-tools"], ["--plan-tools"], ["--deploy", "--functional"],
             ["--deploy", "--install-tools", "--check-only", "--powered-safe"],
             ["--start", "--powered-safe", "--install-tools"], ["--prepare", "--plan-tools"],
             [], ["04"], ["--run", "00,04"], ["--run", "00,00"], ["03", "300"], ["--rack"], ["--local"], ["--management"],
@@ -56,14 +56,15 @@ class CliTest(unittest.TestCase):
         ]
         with patch.object(cli, "collect", side_effect=AssertionError("unexpected collection")):
             for args in cases:
-                with self.subTest(args=args), self.assertRaises(SystemExit) as error:
-                    cli.parse(args)
-                self.assertEqual(error.exception.code, 2)
+                with self.subTest(args=args):
+                    with self.assertRaises(SystemExit) as error:
+                        cli.parse(args)
+                    self.assertEqual(error.exception.code, 2)
 
     def test_offline_deployment_needs_explicit_mode_and_valid_media(self):
         hosts = self.root/"hosts.txt"
         hosts.write_text("".join(f"tray{i:02d}\n" for i in range(1, 19)))
-        args = ["--deploy", "--powered-safe", "--hosts", str(hosts), "--output", str(self.root)]
+        args = ["--deploy", "--hosts", str(hosts), "--output", str(self.root)]
         with patch.object(cli.sys, "platform", "linux"), patch.object(cli.deploy, "check_tools", return_value=0) as check, \
                 patch.object(cli.deploy, "install_tools", return_value=0) as install, \
                 patch.object(cli.media, "verify_tree", return_value=64) as verify:
@@ -201,21 +202,35 @@ class CliTest(unittest.TestCase):
         self.assertEqual(target.read_text(), "unmodified")
         self.assertFalse(session.delivery_path(folder).exists())
 
-    def test_original_entry_points(self):
-        for option in (["--start"], ["--run", "00,03"], ["01_gpu"], ["network"]):
-            args = cli.parse(option + self.options[1:])
-            self.assertFalse(args.functional)
-            self.assertTrue(args.management)
-        self.assertEqual(cli.parse(["--run", "01,comm"] + self.options[1:]).modules, ["01_gpu", "02_comm_nvlink"])
+    def test_one_hosts_file_for_start_and_numbered_entries(self):
+        hosts = self.root / "HOSTS_FILE"
+        hosts.write_text("".join(f"tray{i:02d}\n" for i in range(1, 19)))
+        (self.root / "ACCEPT_CONFIG").write_text("unused")
+        for option in (["--start"], ["--run", "00,03"], ["01_gpu"], ["network"], ["--run", "01,02", "--trays", "T03"]):
+            args = cli.parse(option)
+            self.assertEqual(args.hosts, hosts)
+            self.assertTrue(args.automatic and args.rack)
+            self.assertEqual(args.functional, option != ["--run", "00,03"])
+            self.assertFalse(args.management or args.site or args.snapshot)
+        self.assertEqual(cli.parse(["--run", "01,comm"]).modules, ["01_gpu", "02_comm_nvlink"])
+        self.assertEqual(cli.main(["--deploy", "--check-only"]), 0)
+        self.assertIn("托盘清单 18/18", self.out.getvalue())
+        with patch.object(cli.deploy, "check_tools", return_value=0) as check:
+            self.assertEqual(cli.main(["--deploy"]), 0)
+            check.assert_called_once_with(hosts.read_text().splitlines())
+        # A former read-only command cannot accidentally run a calculation.
+        self.assertFalse(cli.parse(["--start", "--powered-safe"]).functional)
+
+    def test_report_entry_points(self):
         folder = self.collect()
         for option in ("--report", "--finish", "--pack"):
             for target in ([], [folder.name[8:]], [str(folder)]):
                 self.assertEqual(cli.main([option, *target, "--output", str(self.root)]), 0)
         self.assertTrue(session.delivery_path(folder).is_file())
 
-    def test_default_start_uses_offline_snapshot(self):
+    def test_management_record_can_be_opened_without_connecting(self):
         with patch.dict("os.environ", {"RACK_DEVICES": str(self.snapshot)}):
-            self.assertEqual(cli.main(["--start", "--output", str(self.root)]), 1)
+            self.assertEqual(cli.main(["--management", "--output", str(self.root)]), 1)
         folder, = self.root.glob("session_*")
         self.assertTrue((folder / "raw/RACK.json").is_file())
         self.assertFalse((folder / "raw/T01.json").exists())
