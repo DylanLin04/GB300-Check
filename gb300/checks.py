@@ -330,7 +330,7 @@ def _imex(ctx):
     else:
         status, note = "PASS", f"IMEX 域 UP，{len(expected)} 台就绪"
     ctx.add("fabric", "IMEX", status, note,
-            dict(domains=domains, node_count=len(nodes), expected=expected, off=off, missing=missing, down=down), "gpu_imex")
+            dict(domains=domains, query_failed=bool(rc), node_count=len(nodes), expected=expected, off=off, missing=missing, down=down), "gpu_imex")
 
 
 def collect(ctx):
@@ -338,5 +338,5 @@ def collect(ctx):
                                   ("fabric", "拓扑", _topology), ("fabric", "IMEX", _imex)):
         try:
             read(ctx)
-        except (OSError, ValueError, TypeError, IndexError, KeyError, csv.Error) as exc:
+        except Exception as exc:
             ctx.add(section, device, "UNKNOWN", f"采集或解析不完整，{type(exc).__name__}")
