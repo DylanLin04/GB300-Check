@@ -27,7 +27,7 @@ def main(plan, probe, guard=None):
         if guard:
             reason = guard()
             if reason:
-                raise probe.Skip("prerequisite", reason)
+                raise probe.Skip("permission" if "权限不足" in reason else "prerequisite", reason)
         peer = exchange({"ready": plan["tray"], "role": plan["role"]})
         if peer != {"ready": plan["peer_tray"], "role": 1 - plan["role"]}:
             raise PeerStopped
