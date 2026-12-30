@@ -27,7 +27,7 @@ class ForwardTest(unittest.TestCase):
                               capture_output=True, text=True, encoding="utf-8", timeout=3)
 
     def test_only_t01_runs_the_approved_command_and_returns_its_exit_status(self):
-        for args in (["--deploy"], ["--start"], ["--run", "08", "--trays", "T01,T02"],
+        for args in (["--deploy"], ["--rack-status"], ["--start"], ["--run", "08", "--trays", "T01,T02"],
                      ["--start", "--trays", "T03"], ["--run", "01,02"], ["--deploy", "--powered-safe"], ["--start", "--powered-safe"],
                      ["--finish", "20261230_132400"], ["--finish", "20261230_132400_123456"],
                      ["--run", "02", "--powered-safe"],
