@@ -363,6 +363,31 @@ class RackRun(unittest.TestCase):
         self.assertEqual(gates["T18"]["rack_w"], 1017)
         self.assertEqual(session.replay(self.folder), "PASS")
 
+    def test_power_reading_still_required_without_site_limits(self):
+        del self.site["ranges"]
+        self.assertEqual(self.invoke(), 0)
+        self.assertEqual(self.active, list(range(18)))
+        self.assertEqual(session.replay(self.folder), "PASS")
+
+        for value in (None, False, 0):
+            with self.subTest(initial=value), patch.dict(self.snapshot, rack_w=value):
+                self.assertEqual(self.invoke(), 1)
+                self.assertFalse(self.active)
+        with patch.dict(self.site, ranges={"rack_w": [2000, 1]}):
+            self.assertEqual(self.invoke(), 1)
+            self.assertFalse(self.active)
+
+        start = dt.datetime.now(dt.timezone.utc) - dt.timedelta(seconds=30)
+        self.snapshot["captured_at"] = start.isoformat()
+        for value in (None, 0, -1):
+            with self.subTest(refreshed=value):
+                new = dict(self.snapshot, rack_w=value, captured_at=(start + dt.timedelta(seconds=1)).isoformat())
+                self.after_tray = lambda i, path: path.write_text(json.dumps(new))
+                self.assertEqual(self.invoke(), 2 if value == -1 else 1)
+                self.assertEqual(self.active, [0])
+                gates = json.loads((self.folder / "raw/RACK.json").read_text())["active_snapshots"]
+                self.assertEqual(gates["T02"]["status"], "FAIL" if value == -1 else "UNKNOWN")
+
     def test_changed_export_stops_before_next_action(self):
         start = dt.datetime.now(dt.timezone.utc) - dt.timedelta(seconds=60)
         self.snapshot["captured_at"] = start.isoformat()
