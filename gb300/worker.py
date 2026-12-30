@@ -31,6 +31,20 @@ def _unavailable(tool, rc, error, output, exc):
     return None
 
 
+def _failure_note(entry):
+    if entry.get("skip_note"):
+        return entry["skip_note"]
+    rc = entry["rc"]
+    tool = (entry.get("args") or ["查询命令"])[0]
+    if rc == 124:
+        return f"{tool} 超时或已到托盘采集时限"
+    if rc == 125:
+        return f"{tool} 输出超限，记录已截断"
+    if rc == 126:
+        return f"{tool} 无法启动，请核对程序及权限"
+    return f"{tool} 查询异常，退出码 {rc}"
+
+
 class Context:
     def __init__(self, tray, host, hosts):
         self.tray, self.host, self.hosts = tray, host, hosts
@@ -44,10 +58,11 @@ class Context:
             status = "UNKNOWN"
         if section != "function" and status in ("UNKNOWN", "SKIP"):
             failed = [self.raw[k] for k in keys if isinstance(self.raw.get(k), dict) and self.raw[k].get("rc")]
-            if failed and all(entry.get("skip_reason") for entry in failed):
-                notes = "，".join(dict.fromkeys(entry["skip_note"] for entry in failed))
-                status = "SKIP"
-                details = dict(details or {}, skip_reason=failed[0]["skip_reason"], skip_note=notes)
+            if failed:
+                notes = "，".join(dict.fromkeys(_failure_note(entry) for entry in failed))
+                if all(entry.get("skip_reason") for entry in failed):
+                    status = "SKIP"
+                    details = dict(details or {}, skip_reason=failed[0]["skip_reason"], skip_note=notes)
                 summary = f"{notes}。{summary}"
         self.rows.append(dict(tray=self.tray, section=section, device=device, status=status,
                               summary=summary, details=details or {}, evidence=keys))
