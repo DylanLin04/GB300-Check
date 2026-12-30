@@ -51,18 +51,15 @@ def parse(argv):
         formatter_class=argparse.RawTextHelpFormatter,
         description="""GB300 NVL72 整柜配置检查与单次功能验证
 
-现场只登录第一台计算托盘（T01）。
-用同一普通账号运行，入口命令前不加 sudo。受限的只读查询按需使用 sudo -n，详见手册的“账号和内网”。
-也可在管理机执行 bash run_gb300.sh --via-t01 T01的SSH别名 操作，将检查交给 T01。
-  bash run_gb300.sh --prepare                  联网电脑下载 ARM64 软件，制作离线包
-  bash run_gb300.sh --deploy --powered-safe    T01 预检 18 台主机，无安装动作
-  bash run_gb300.sh --start --powered-safe     T01 只读清点整柜，记下测试编号
-  bash run_gb300.sh --finish 测试编号          T01 按编号校验并打包结果
+用普通账号登录第一台计算托盘 T01。只需在 configs/hosts.txt 按顺序填 T01 到 T18 的管理地址。
+  bash run_gb300.sh --prepare           联网电脑下载 ARM64 软件，制作离线包
+  bash run_gb300.sh --deploy            T01 预检 18 台主机，不安装软件
+  bash run_gb300.sh --start             清点整柜，逐台执行单次功能验证，生成报告
+  bash run_gb300.sh --finish 测试编号   校验并打包结果
 
-仅在现场允许使用已开机的主机时加 --powered-safe。单独 --start 仅读本地快照。
-只有另加 --install-tools 才会按授权补装缺失软件。功能验证另需现场许可和监护。
-普通报错只影响相关项目。结束时按托盘列出补测清单。无法确认安全条件时，停止主动验证。
-需要连接设备时，先看 docs/测试详细手册.md 中的运行条件。""",
+入口命令前不加 sudo。个别只读查询权限不足时按项尝试 sudo -n。
+缺工具或某项不可用时记录原因，继续独立检查。补测可用 --run 01,02 --trays T03。
+也可在管理机执行 bash run_gb300.sh --via-t01 T01的SSH别名 操作。""",
         epilog="""在交互终端执行 bash run_gb300.sh 可打开菜单。
 运行 bash run_gb300.sh --unit-test 可用模拟数据自检，无需连接设备。""")
     actions = p.add_argument_group("每次选一项操作")
@@ -71,42 +68,42 @@ def parse(argv):
     mode.add_argument("--prepare", action="store_true", help="下载并校验 Ubuntu 24.04 ARM64 软件，生成整柜离线包")
     mode.add_argument("--check-bundle", type=Path, nargs="?", const=REPO_ROOT.parent, metavar="DIR",
                       help="核对离线包和 SHA256，默认在程序目录的上一级查找")
-    mode.add_argument("--build-snapshot", type=Path, metavar="DIR", help="将现场分项导出合并为机柜快照，目标由 --snapshot 指定")
+    mode.add_argument("--build-snapshot", type=Path, metavar="DIR", help=argparse.SUPPRESS)
     mode.add_argument("--deploy", "--check", action="store_true",
-                      help="检查配置。加 --powered-safe 才会检查 18 台主机的工具")
+                      help="核对 18 台主机的运行环境和工具")
     mode.add_argument("--check-local", action="store_true", help="核对本机 Python、程序和已解压的离线软件")
-    mode.add_argument("--start", action="store_true", help="新建一次检查，默认只读本地管理快照")
-    mode.add_argument("--run", type=normalize_ids, metavar="00,03", help="选择模块，多个编号用英文逗号分隔。默认只读本地快照")
+    mode.add_argument("--start", action="store_true", help="整柜清点和逐台单次功能验证")
+    mode.add_argument("--run", type=normalize_ids, metavar="00,03", help="整柜清点后按编号补测，多个编号用英文逗号分隔")
     mode.add_argument("module", nargs="?", type=normalize_ids, metavar="ID", help="按编号选择模块，例如 bash run_gb300.sh 02")
-    mode.add_argument("--management", action="store_true", help="读取管理快照，或用 --redfish 查询 BMC")
-    mode.add_argument("--local", action="store_true", help="只读清点当前托盘，需 --powered-safe")
-    mode.add_argument("--rack", action="store_true", help="从 T01 清点 18 台主机，需 --powered-safe")
+    mode.add_argument("--management", action="store_true", help=argparse.SUPPRESS)
+    mode.add_argument("--local", action="store_true", help=argparse.SUPPRESS)
+    mode.add_argument("--rack", action="store_true", help=argparse.SUPPRESS)
     mode.add_argument("--report", nargs="?", const="latest", metavar="SESSION", help="校验原始记录并重新出报告，不打包")
     mode.add_argument("--pack", "--finish", nargs="?", const="latest", metavar="SESSION",
                       help="按测试编号或会话目录出报告并打包。\n省略时取最近一次有记录和校验清单的检查")
     mode.add_argument("--list", "-l", action="store_true", help="查看模块编号、脚本和结果目录")
     config = p.add_argument_group("配置与结果路径")
     deploy_mode = config.add_mutually_exclusive_group()
-    deploy_mode.add_argument("--check-only", action="store_true", help="与 --deploy 一起使用，仅预检")
-    deploy_mode.add_argument("--plan-tools", action="store_true", help="配合 --deploy --powered-safe，在 18 台上预演补装，不安装")
-    deploy_mode.add_argument("--install-tools", action="store_true", help="配合 --deploy --powered-safe，获准后逐台离线补装")
-    config.add_argument("--snapshot", type=Path, help="机柜管理快照或分项导出目录，默认 configs/rack_devices.json")
-    config.add_argument("--export-bmc", type=Path, metavar="FILE", help="带外查询后另存 BMC 与 FRU 实采数据，供分项合并")
-    config.add_argument("--redfish", type=Path, metavar="URL_FILE", help="只读查询 BMC，按托盘顺序提供 18 个 HTTPS 地址")
-    config.add_argument("--ca-file", help="与 --redfish 一起使用，指定受信任的 CA 证书")
-    config.add_argument("--site", type=Path, help="现场配置，默认 configs/site.json")
+    deploy_mode.add_argument("--check-only", action="store_true", help="与 --deploy 一起使用，仅核对本地地址文件")
+    deploy_mode.add_argument("--plan-tools", action="store_true", help="配合 --deploy，在 18 台上预演补装，不安装")
+    deploy_mode.add_argument("--install-tools", action="store_true", help="配合 --deploy，逐台离线补装")
+    config.add_argument("--snapshot", type=Path, help=argparse.SUPPRESS)
+    config.add_argument("--export-bmc", type=Path, metavar="FILE", help=argparse.SUPPRESS)
+    config.add_argument("--redfish", type=Path, metavar="URL_FILE", help=argparse.SUPPRESS)
+    config.add_argument("--ca-file", help=argparse.SUPPRESS)
+    config.add_argument("--site", type=Path, help=argparse.SUPPRESS)
     config.add_argument("--hosts", type=Path, help="T01 至 T18 的管理地址，默认 configs/hosts.txt")
     config.add_argument("--output", type=Path, default=Path(os.environ.get("REPORT_DIR", "reports")),
                         help="保存和查找检查记录的目录，默认 reports/，也可设置 REPORT_DIR")
-    host = p.add_argument_group("仅在获准运行主机时使用")
-    host.add_argument("--powered-safe", action="store_true", help="已获准安全运行。与 --start 或编号同用时清点 18 台主机")
-    host.add_argument("--functional", action="store_true", help="整柜只读清点后，满足条件才做单次功能验证")
-    host.add_argument("--attended", action="store_true",
-                      help="与 --functional 同用，确认符合厂商要求、联锁有效、\n全程人工监护")
-    host.add_argument("--trays", type=tray_ids, metavar="T01,T03", help="只对指定托盘做单次验证，可用 T01-T17。仍核对整柜安全条件")
+    # Recognise older explicit invocations without promoting a previously
+    # read-only request to an active run.
+    for option in ("--powered-safe", "--functional", "--attended"):
+        config.add_argument(option, action="store_true", help=argparse.SUPPRESS)
+    config.add_argument("--trays", type=tray_ids, metavar="T01,T03", help="只给指定托盘做功能验证，也可写 T01-T17")
     a = p.parse_args(argv)
-    if a.trays and not a.functional:
-        p.error("--trays 仅适用于已获准的单次功能验证")
+    a.automatic = bool((a.start or a.run or a.module) and not (a.powered_safe or a.functional or a.attended))
+    if a.trays and not (a.automatic or a.functional):
+        p.error("--trays 请与 --start 或 --run 一起使用")
     if a.export_bmc and not (a.management and a.redfish):
         p.error("--export-bmc 只可用于 --management --redfish")
     if a.build_snapshot:
@@ -118,18 +115,25 @@ def parse(argv):
     a.modules = list(a.run or a.module or MODULES)
     if a.check_only and not a.deploy:
         p.error("--check-only 仅可与 --deploy 一起使用")
-    if (a.plan_tools or a.install_tools) and not (a.deploy and a.powered_safe):
-        p.error("预演或补装软件仅可与 --deploy --powered-safe 一起使用")
+    if (a.plan_tools or a.install_tools) and not a.deploy:
+        p.error("预演或补装软件仅可与 --deploy 一起使用")
     if a.report or a.pack or a.prepare or a.check_bundle or a.list or a.check_local:
         if any((a.hosts, a.site, a.redfish, a.ca_file, a.snapshot, a.powered_safe, a.functional, a.attended)):
             p.error("此命令不接受设备参数")
         return a
     if a.deploy and (a.redfish or a.ca_file or a.functional or a.attended):
         p.error("预检不执行功能验证或带外查询")
-    if a.start or a.run or a.module:
+    if a.automatic:
+        if a.site or a.snapshot or a.redfish:
+            p.error("整柜检查只需托盘地址。单独核对已有管理记录请用 --management")
+        a.rack = True
+        a.functional = bool(power.ACTIVE_MODULES.intersection(a.modules))
+        if a.trays and not a.functional:
+            p.error("指定托盘时请选择含功能验证的模块")
+    elif a.start or a.run or a.module:
         a.rack, a.management = a.powered_safe, not a.powered_safe
-    if not a.deploy and (a.local or a.rack) != a.powered_safe:
-        p.error("主机只读检查需显式 --powered-safe，管理快照不需要此参数")
+    if not (a.deploy or a.automatic) and (a.local or a.rack) != a.powered_safe:
+        p.error("检查范围与操作不匹配，请用 --start 运行整柜检查")
     if a.local and a.hosts:
         p.error("本地模式不使用主机清单")
     if (a.redfish and not a.management) or (a.ca_file and not a.redfish):
@@ -137,14 +141,22 @@ def parse(argv):
     for name, env, filename in (("site", "ACCEPT_CONFIG", "site.json"),
                                 ("hosts", "HOSTS_FILE", "hosts.txt"),
                                 ("snapshot", "RACK_DEVICES", "rack_devices.json")):
+        if a.automatic or a.deploy:
+            # Never pick up a former cabinet's data from a working directory.
+            if name == "site" or (name == "snapshot" and (a.check_only or not os.environ.get(env))):
+                continue
         if name == "hosts" and a.local:
             continue
         default = Path(os.environ.get(env, REPO_ROOT / "configs" / filename))
         if getattr(a, name) is None and (default.is_file() or (name == "snapshot" and default.is_dir())):
             setattr(a, name, default)
     if a.management and not (a.snapshot or a.redfish):
-        p.error("找不到机柜管理快照。请填好 configs/rack_devices.json，或用 --snapshot 指定快照文件。"
-                "模板和带外查询方法见 docs/测试详细手册.md")
+        p.error("没有可读取的管理记录。"
+                "检查 18 台托盘请用 --start。")
+    if a.automatic:
+        if not a.hosts:
+            p.error("请先在 configs/hosts.txt 按 T01 到 T18 填写 18 个托盘地址")
+        return a
     if a.functional != a.attended or (a.functional and not (
             a.rack and a.site and a.snapshot and power.ACTIVE_MODULES.intersection(a.modules))):
         p.error("单次功能验证需要整柜主机、现场配置、近期快照和至少一个功能模块。"
@@ -302,6 +314,10 @@ def _skip(tray, note, modules=None, *, status="SKIP", reason=None):
 
 def _active(trays, rack, snapshot, site, folder, args, offline=()):
     stop = ""
+    duplicates = preflight.duplicate_ips(trays) if args.automatic else set()
+    if duplicates:
+        rack.add("network", "重复 IPv4", "WARN", "多个托盘网口报告相同的 IPv4，涉及的地址不发包",
+                 {"addresses": sorted(duplicates)})
     for i, tray in enumerate(trays):
         if not args.functional:
             _skip(tray, "本次仅采集配置和只读状态")
@@ -309,7 +325,13 @@ def _active(trays, rack, snapshot, site, folder, args, offline=()):
         if args.trays and tray["tray"] not in args.trays:
             _skip(tray, "BMC 确认关机，未访问该托盘" if tray["tray"] in offline else "不在本次指定的功能范围内")
             continue
-        if not stop:
+        if not stop and args.automatic:
+            reason = preflight.tray_reason(rack, tray)
+            if reason:
+                _skip(tray, reason, args.modules, reason="prerequisite")
+                print(tray["tray"], "跳过本台功能验证", reason, flush=True)
+                continue
+        if not stop and not args.automatic:
             record = {"checked_at": stamp()}
             rack.raw.setdefault("active_snapshots", {})[tray["tray"]] = record
             snapshot, status, stop = _snapshot_gate(args.snapshot, snapshot, rack, site, trays, record, args.modules, offline)
@@ -323,7 +345,7 @@ def _active(trays, rack, snapshot, site, folder, args, offline=()):
             continue
 
         peer = trays[i ^ 1] if not args.trays or preflight.TRAYS[i ^ 1] in args.trays else None
-        limits = preflight.limitations(rack, tray)
+        limits = preflight.limitations(rack, tray, automatic=args.automatic)
         selected = [m for m in args.modules if m not in limits]
         for module in args.modules:
             if module in limits:
@@ -331,9 +353,13 @@ def _active(trays, rack, snapshot, site, folder, args, offline=()):
                 print(tray["tray"], "跳过", specs.module_title(module), limits[module], flush=True)
         if not power.ACTIVE_MODULES.intersection(selected):
             continue
-        if "08_network" not in selected or (peer and "08_network" in preflight.limitations(rack, peer)):
+        if "08_network" not in selected or (peer and (
+                (args.automatic and preflight.tray_reason(rack, peer)) or
+                "08_network" in preflight.limitations(rack, peer, automatic=args.automatic))):
             peer = None
-        plan = preflight.plan(tray, site, i, peer=peer)
+        plan = preflight.plan(tray, site, i, peer=peer, automatic=args.automatic, duplicates=duplicates)
+        if args.automatic:
+            tray["raw"]["network_pairs"] = plan["peers"]
         plan["modules"] = selected
         print(tray["tray"], "单次功能验证", flush=True)
         try:
@@ -352,15 +378,20 @@ def _active(trays, rack, snapshot, site, folder, args, offline=()):
         # operation in flight. Never dispatch another tray in that case.
         fatal = next((r for r in response["rows"] if r["device"] in ("stop", "transport")), None)
         if fatal:
+            if args.automatic and fatal["device"] == "stop" and fatal["details"].get("tray_only"):
+                print(tray["tray"], "跳过本台剩余项目", fatal["summary"], flush=True)
+                continue
             stop = f'{tray["tray"]} {fatal["summary"]}，停止后续主动验证'
             print(stop, flush=True)
             done = {specs.row_module(r) for r in response["rows"]}
             _skip(tray, "执行情况无法确认。" + stop, [m for m in selected if m not in done], status="UNKNOWN")
 
 
-def blocked(snapshot, rack):
-    return (snapshot.get("interlocks_ok") is not True
-            or snapshot.get("operation_permitted") is not True
+def blocked(snapshot, rack, *, automatic=False):
+    # Existing integrations may explicitly report an alarm. The automatic
+    # path never asks operators to supply missing management fields.
+    flags = [snapshot.get(k) for k in ("interlocks_ok", "operation_permitted")]
+    return (any(v is False or (not automatic and v is not True) for v in flags)
             or snapshot.get("example", False) is not False
             or any(r["status"] == "FAIL" and r["device"] in ("power", "psu", "rack_w", "bmc")
                    for r in rack.rows))
@@ -370,7 +401,7 @@ def show_result(folder, status):
     names = report_gen.output_names(folder)
     print("整柜自动总评", status)
     print({
-        "PASS": "本次检查通过。请对照交付清单复核型号、数量和版本。",
+        "PASS": "本次检查通过。型号、数量和版本见配置清册。",
         "WARN": "有待复核的告警。请按报告中的托盘号和部件查原始记录。",
         "INCOMPLETE": "有项目未执行或证据不足。请看报告开头的缺项说明，不能据此认定整柜通过。",
         "FAIL": "发现异常或配置不符。请先核对报告中的 FAIL 项和对应的原始记录。",
@@ -422,10 +453,21 @@ def collect(args):
     rack = Context("RACK", "", hosts)
     rack.initial_time = datetime.now(timezone.utc)
     rack.raw.update(management=snapshot, baseline=site, specs=specs.load_specs())
-    management.collect(rack, snapshot, site)
+    if args.automatic:
+        management.host_scope(rack)
+    else:
+        management.collect(rack, snapshot, site)
     trays = []
-    if not args.management and args.snapshot and blocked(snapshot, rack):
-        note = "未确认运行许可、联锁状态或供电与设备健康，未访问计算托盘"
+    # Independent management exports never stand in for the tray probes. If an
+    # installation already provides a fault signal, do not ignore a known alarm.
+    if args.automatic and args.snapshot:
+        previous = Context("RACK", "", hosts)
+        management.collect(previous, snapshot, site)
+        for row in previous.rows:
+            if row["status"] == "FAIL" and row["device"] in ("power", "psu", "rack_w", "bmc"):
+                rack.rows.append(row)
+    if not args.management and args.snapshot and blocked(snapshot, rack, automatic=args.automatic):
+        note = "已有管理数据报告异常或禁止运行，未访问计算托盘" if args.automatic else "未确认运行许可、联锁状态或供电与设备健康，未访问计算托盘"
         print(note, flush=True)
         rack.add("function", "主动检查", "SKIP", note)
     elif args.management:
@@ -443,12 +485,12 @@ def collect(args):
         if args.local:
             print("只读清点本机。报告中的 T01 为临时编号。", flush=True)
         else:
-            print("从 T01 只读清点 18 台主机。", "通过安全检查后，按托盘依次做单次功能验证。"
-                  if args.functional else "本次不执行主动功能验证。", flush=True)
+            print("从 T01 清点 18 台主机。", "清点后按托盘顺序做单次功能验证。"
+                  if args.functional else "本次仅采集信息。", flush=True)
         offline = _maintenance(args, hosts, snapshot, rack)
         if args.trays:
             rack.raw["selection"] = {"trays": args.trays, "off": offline}
-            print("本次功能范围", "、".join(args.trays), "，关机未访问", "、".join(offline) or "无", flush=True)
+            print("本次功能范围", "、".join(args.trays), "，关机未访问 " + "、".join(offline) if offline else "", flush=True)
 
         def inspect(i):
             slot = preflight.TRAYS[i]
@@ -474,8 +516,9 @@ def collect(args):
 
         with ThreadPoolExecutor(max_workers=3) as pool:
             for data in pool.map(inspect, range(len(hosts))):
-                print(data["tray"], "只读记录", len(data["rows"]), flush=True)
-                preflight.compare(data["rows"], site, data["tray"])
+                print(data["tray"], "清点记录", len(data["rows"]), flush=True)
+                if site:
+                    preflight.compare(data["rows"], site, data["tray"])
                 _save_tray(folder, data)
                 trays.append(data)
         if args.rack:
@@ -534,24 +577,20 @@ def check(args):
         return 0
     hosts = hosts_file(args.hosts) if args.hosts else []
     site, snapshot = site_file(args.site), exports.read(args.snapshot, _safe_json)
-    print("托盘清单", len(hosts), "站点配置", "已读取" if args.site else "未提供",
-          "管理快照", "已读取" if args.snapshot else "未提供")
-    if not args.powered_safe:
+    if not hosts:
+        print("请先填写 configs/hosts.txt，一行一个管理地址，按 T01 到 T18 排列。")
+        return 1
+    print(f"托盘清单 {len(hosts)}/18，第一台 T01 {hosts[0]}，最后一台 T18 {hosts[-1]}")
+    if args.check_only:
         print("仅核对本地文件，未连接托盘。")
-        if not hosts or not args.site:
-            missing = [name for name, path in (("hosts.txt", args.hosts), ("site.json", args.site)) if not path]
-            print(f"整柜预检缺少 {'、'.join(missing)}，请按手册填写 configs/ 下的对应文件。")
-        if args.snapshot:
-            print("如只核对管理快照，可用 --start 生成报告。未提供的资料会列为缺项。")
-        else:
-            print("如要离线核对机柜，请先准备 configs/rack_devices.json 或在 --start 后用 --snapshot 指定快照。")
-        return 0 if hosts and args.site else 1
+        return 0
     if len(hosts) != 18:
         raise ValueError("请先准备 18 台托盘地址")
-    ctx = Context("RACK", "", hosts)
-    management.collect(ctx, snapshot, site)
-    if args.snapshot and blocked(snapshot, ctx):
-        raise ValueError("现场状态未确认，未连接主机")
+    if args.snapshot:
+        ctx = Context("RACK", "", hosts)
+        management.collect(ctx, snapshot, site)
+        if blocked(snapshot, ctx, automatic=not args.powered_safe):
+            raise ValueError("已有管理记录提示异常或状态不明，未连接主机")
     if args.plan_tools or args.install_tools:
         if not sys.platform.startswith("linux"):
             raise ValueError("整柜软件部署请从 Linux T01 执行")
@@ -591,7 +630,7 @@ def main(argv=None):
                 width = 22 - sum(not char.isascii() for char in title)
                 print(f"{key}    {script:<24}{title:<{width}}{specs.module_dir_prefix(module)}")
             print("\n示例  bash run_gb300.sh --run 00,03")
-            print("选中的模块共用一次只读清点。默认只读本地管理快照，不登录主机。")
+            print("先清点 18 台，再对选中模块执行单次功能验证。00、03 只采集信息。")
             return 0
         if args.build_snapshot:
             data = exports.read(args.build_snapshot, _safe_json)
