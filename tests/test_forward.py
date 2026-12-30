@@ -27,7 +27,8 @@ class ForwardTest(unittest.TestCase):
                               capture_output=True, text=True, encoding="utf-8", timeout=3)
 
     def test_only_t01_runs_the_approved_command_and_returns_its_exit_status(self):
-        for args in (["--deploy", "--powered-safe"], ["--start", "--powered-safe"],
+        for args in (["--deploy"], ["--start"], ["--run", "08", "--trays", "T01,T02"],
+                     ["--start", "--trays", "T03"], ["--run", "01,02"], ["--deploy", "--powered-safe"], ["--start", "--powered-safe"],
                      ["--finish", "20261230_132400"], ["--finish", "20261230_132400_123456"],
                      ["--run", "02", "--powered-safe"],
                      ["--run", "01,02", "--powered-safe", "--functional", "--attended"],
@@ -64,8 +65,8 @@ class ForwardTest(unittest.TestCase):
     def test_rejects_extra_commands_arguments_and_environment_before_ssh(self):
         for target in ("", "-oBad", "user@target", "a b", "alias;exit", "alias\nother"):
             self.reject("--deploy", "--powered-safe", target=target)
-        for args in ([], ["--start"], ["--deploy"], ["--deploy", "--powered-safe", "--install-tools"],
-                     ["--start", "--powered-safe", "--trays", "T01"], ["--run", "08", "--powered-safe"],
+        for args in ([], ["--start", "--install-tools"], ["--deploy", "--start"], ["--deploy", "--powered-safe", "--install-tools"],
+                     ["--start", "--powered-safe", "--trays", "T01"], ["--run", "04", "--powered-safe"],
                      ["--start", "--powered-safe", "--functional"], ["--run", "01,02 --powered-safe"],
                      ["--start", "--powered-safe", "--attended"], ["--finish"], ["--finish", "latest"],
                      ["--finish", "20261230_132400;exit"], ["--finish", "20261230_132400", "--site", "/tmp"],
