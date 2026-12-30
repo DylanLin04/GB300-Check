@@ -13,11 +13,13 @@ import subprocess
 import sys
 from tempfile import TemporaryDirectory
 
+PYVERBS = "python3-pyverbs"
+PYTHON_LIB = "libpython3.12t64"
 TOOLS = {
     "pciutils": ("lspci",), "dmidecode": ("dmidecode",), "nvme-cli": ("nvme",),
     "ipmitool": ("ipmitool",), "iproute2": ("ip", "rdma", "devlink"),
     "ethtool": ("ethtool",), "iputils-ping": ("ping",),
-    "util-linux": ("lscpu", "lsblk", "findmnt", "dmesg"), "libnccl2": (),
+    "util-linux": ("lscpu", "lsblk", "findmnt", "dmesg"), "libnccl2": (), PYVERBS: (),
 }
 # 仅把允许补装的依赖放入候选索引。系统基础包、驱动等不会成为候选。
 AUX = set("""pci.ids libpci3 libkmod2 libnvme1t64 libjson-c5 uuid-runtime
@@ -45,6 +47,20 @@ def check_platform():
         raise ValueError("仅支持 Ubuntu 24.04 ARM64、64 KiB 内核页")
 
 
+def pyverbs_ready():
+    # 只导入模块，不打开 RDMA 设备。单独进程隔离加载错误和超时。
+    probe = "from pyverbs import device, pd, cq, mr, qp, addr, wr, enums, pyverbs_error; print('ready')"
+    # 预演与功能验证使用同一登录环境。提权后只启动系统 Python，仍受预演清单约束。
+    privileged = os.geteuid() == 0
+    executable = sys.executable if privileged else (shutil.which("python3") or sys.executable)
+    try:
+        value = subprocess.check_output([executable, "-I", "-B", "-c", probe],
+                                        env=ENV if privileged else None, stderr=subprocess.DEVNULL, timeout=2, text=True)
+        return value.strip() == "ready"
+    except (OSError, subprocess.SubprocessError, UnicodeError):
+        return False
+
+
 def inventory():
     if command("dpkg", "--audit").strip():
         raise ValueError("系统存在未完成的软件包操作，请先核对 dpkg --audit 的输出")
@@ -63,6 +79,10 @@ def inventory():
             print(f"保留现场 {name}，未找到 {'、'.join(absent)}，请核对命令路径和权限", file=sys.stderr)
     if re.search(r"(?m)^\s*libnccl\.so\.2\s", command("ldconfig", "-p")):
         available.add("libnccl2")
+    if pyverbs_ready():
+        available.add(PYVERBS)
+    elif PYVERBS in installed:
+        print("跳过 python3-pyverbs，已有软件包但无法导入，保留原版本。请核对 Python 和 RDMA 驱动。", file=sys.stderr)
     return installed | available
 
 
@@ -83,7 +103,8 @@ def index_packages(work, existing):
             raise ValueError(f"{name} 重复、缺失或为符号链接")
         names.add(name)
         # 在安装进程自己的临时目录内计算校验值和建立索引。
-        candidate = name not in existing and (name in TOOLS or name in AUX)
+        candidate = name not in existing and (name in TOOLS or name in AUX
+                                               or (name == PYTHON_LIB and PYVERBS not in existing))
         target = work / path.name if candidate else path
         if candidate:
             shutil.copyfile(path, target)
@@ -132,8 +153,9 @@ Acquire::Retries "0";
     return dict(ENV, APT_CONFIG=str(config))
 
 
-def apply_plan(mode, missing, available, env, approved=None):
-    command("apt-get", "update", "--error-on=any", env=env)
+def simulate(missing, available, env, approved):
+    if PYVERBS not in missing:
+        available = available - {PYVERBS, PYTHON_LIB}
     args = ["--no-remove", "--no-upgrade", "--no-install-recommends", "install", *sorted(missing)]
     plan = command("apt-get", "-s", *args, env=env)
     add = set()
@@ -149,6 +171,25 @@ def apply_plan(mode, missing, available, env, approved=None):
         raise ValueError("模拟结果不含全部缺失项，取消安装")
     if approved is not None and not add <= approved:
         raise ValueError("实际安装范围超过预演结果，请核对安装环境和软件版本")
+    return args, add
+
+
+def apply_plan(mode, missing, available, env, approved=None):
+    command("apt-get", "update", "--error-on=any", env=env)
+    try:
+        if PYVERBS in missing and approved is not None and PYVERBS not in approved:
+            raise ValueError("该项未列入预演范围")
+        args, add = simulate(missing, available, env, approved)
+    except ValueError as exc:
+        if PYVERBS not in missing:
+            raise
+        # 兼容已有 DOCA/OFED 环境。不能为 pyverbs 更换已装软件或补装驱动。
+        print(f"跳过 python3-pyverbs，{exc}。请核对系统 Python、libibverbs 和 librdmacm 版本。", file=sys.stderr)
+        remaining = missing - {PYVERBS}
+        if not remaining:
+            print("本次无可补装软件")
+            return
+        args, add = simulate(remaining, available, env, approved)
     print("待补装", *sorted(add), flush=True)
     if mode == "install":
         command("apt-get", "-y", *args, env=env)
