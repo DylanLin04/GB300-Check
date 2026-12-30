@@ -1,0 +1,168 @@
+"""CLI safety checks using only temporary, synthetic local files."""
+from contextlib import ExitStack, redirect_stderr, redirect_stdout
+import hashlib
+import io
+import json
+from pathlib import Path
+import tarfile
+import tempfile
+import unittest
+from unittest.mock import patch
+
+from gb300 import acceptance as cli, report_gen, session
+
+
+class CliTest(unittest.TestCase):
+    def setUp(self):
+        stack = ExitStack()
+        self.addCleanup(stack.close)
+        self.root = Path(stack.enter_context(tempfile.TemporaryDirectory()))
+        stack.enter_context(patch.dict("os.environ", {k:str(self.root / k) for k in
+                            ("RACK_DEVICES","ACCEPT_CONFIG","HOSTS_FILE")}))
+        self.snapshot = self.root / "snapshot.json"
+        self.snapshot.write_text(json.dumps({
+            "rack_id": "synthetic", "captured_at": "2026-01-01T01:00:00Z",
+            "feeds": "OK", "redundancy": "N+N", "interlocks_ok": True, "operation_permitted": False,
+        }), encoding="utf-8")
+        self.options = ["--management", "--snapshot", str(self.snapshot), "--output", str(self.root)]
+        self.out, self.err = io.StringIO(), io.StringIO()
+        stack.enter_context(redirect_stdout(self.out))
+        stack.enter_context(redirect_stderr(self.err))
+        stack.enter_context(patch.object(cli.os, "umask"))
+        for target in ("gb300.deploy.fetch", "gb300.redfish.collect", "gb300.worker.Context.cmd",
+                       "gb300.worker.Context.read", "subprocess.Popen", "socket.create_connection"):
+            stub = stack.enter_context(patch(target, side_effect=AssertionError(target)))
+            self.addCleanup(stub.assert_not_called)
+
+    def collect(self):
+        self.assertEqual(cli.main(self.options), 1, self.err.getvalue())
+        folder, = self.root.glob("session_*")
+        return folder
+
+    def test_invalid_flags_never_enter_collection(self):
+        flags = ["--functional", "--attended"]
+        cases = [
+            [], ["04"], ["--run", "00,04"], ["--run", "00,00"], ["03", "300"], ["--rack"], ["--local"], ["--management"],
+            ["--rack", "--powered-safe", "--local"], ["--local", "--powered-safe", "--hosts", "hosts"],
+            ["--rack", "--powered-safe", "--redfish", "urls"], ["--rack", "--powered-safe", *flags],
+            ["--local", "--powered-safe", *flags], [*self.options, *flags],
+            [*self.options, "--ca-file", "ca"], [*self.options, "--powered-safe"],
+            [*self.options, "--duration", "10"], [*self.options, "--repeat", "2"],
+            ["--manag", "--snapshot", "snapshot"], ["--pack", "s", "--site", "file"],
+            ["--report", "s", "--snapshot", "file"], ["--pack", "s", "--report", "s"],
+        ]
+        with patch.object(cli, "collect", side_effect=AssertionError("unexpected collection")):
+            for args in cases:
+                with self.subTest(args=args), self.assertRaises(SystemExit) as error:
+                    cli.parse(args)
+                self.assertEqual(error.exception.code, 2)
+
+    def test_snapshot_only_never_contacts_hosts(self):
+        folder = self.collect()
+        doc = json.loads((folder / "run_data.json").read_text(encoding="utf-8"))
+        self.assertEqual(doc["scope"], "management")
+        self.assertFalse(doc["active"])
+        self.assertEqual({r["tray"] for r in doc["rows"]}, {"RACK"})
+        self.assertEqual([p.name for p in (folder / "raw").iterdir()], ["RACK.json"])
+        self.assertTrue(any(r["device"] == "interlocks" and r["status"] == "SKIP" for r in doc["rows"]))
+        self.assertIn("未放行主动验证", (folder / report_gen.output_names(folder)[0]).read_text(encoding="utf-8"))
+
+    def test_credentials_in_nested_objects_are_rejected_before_saving(self):
+        site = self.root / "site.json"
+        value = "synthetic-do-not-record"
+        for key in ("Password", "userName", "bearerToken", "api_key", "clientSecret", "Authorization"):
+            site.write_text(json.dumps({"firmware": {key: value}}), encoding="utf-8")
+            self.assertEqual(cli.main([*self.options, "--site", str(site)]), 3, key)
+            self.snapshot.write_text(json.dumps({"bmc": [{key: value}]}), encoding="utf-8")
+            self.assertEqual(cli.main(self.options), 3, key)
+        self.assertNotIn(value, self.out.getvalue() + self.err.getvalue())
+        self.assertFalse(list(self.root.glob("session_*")))
+
+    def test_invalid_input_is_not_archived(self):
+        for raw in ('{"rack_id":"one","rack_id":"two"}', '{"rack_w":NaN}', '{"rack_w":1e999}', '[]'):
+            self.snapshot.write_text(raw, encoding="utf-8")
+            self.assertEqual(cli.main(self.options), 3, raw)
+        self.assertFalse(list(self.root.glob("session_*")))
+
+    def test_host_order_and_identity_validation(self):
+        path = self.root / "hosts"
+        names = [f"tray{i:02d}" for i in range(1, 19)]
+        path.write_text("# T01 first\n" + "\r\n".join(names), encoding="utf-8-sig")
+        self.assertEqual(cli.hosts_file(path), names)
+        for invalid in (names[:-1], [*names, "extra"], [*names[:-1], "TRAY01"],
+                        [*names[:-1], "192.0.2.18"], [*names[:-1], "host slots=4"],
+                        [*names[:-1], "operator@host"], [*names[:-1], "-option"]):
+            path.write_text("\n".join(invalid), encoding="utf-8")
+            with self.subTest(last=invalid[-1]), self.assertRaises(ValueError):
+                cli.hosts_file(path)
+
+    def test_pack_exact_allowlist_and_checksum(self):
+        folder = self.collect()
+        (folder / "extra.json").write_text("unrelated")
+        (folder / "raw" / "extra.txt").write_text("unrelated")
+        (folder / report_gen.output_names(folder)[0]).unlink()
+        self.assertEqual(cli.main(["--pack", str(folder)]), 0)
+        package = session.delivery_path(folder)
+        sha = package.with_suffix(".gz.sha256").read_text(encoding="utf-8")
+        self.assertEqual(sha, f"{hashlib.sha256(package.read_bytes()).hexdigest()}  {package.name}\n")
+        doc = json.loads((folder / "run_data.json").read_text())
+        expected = {"run_data.json", "raw/RACK.json", "SHA256SUMS", *session.generated_names(folder, doc)}
+        self.assertTrue(any("00_env_inventory_" in name and name.endswith("/hardware_software_inventory.csv") for name in expected))
+        self.assertEqual(sum(name.endswith("/summary_report.txt") for name in expected), 8)
+        with tarfile.open(package, "r:gz") as archive:
+            self.assertCountEqual(archive.getnames(), [folder.name + "/" + name for name in expected])
+            for name in expected:
+                entry = archive.getmember(folder.name + "/" + name)
+                self.assertTrue(entry.isfile())
+                self.assertEqual(archive.extractfile(entry).read(), (folder / name).read_bytes())
+        self.assertIn("INCOMPLETE", (folder / report_gen.output_names(folder)[0]).read_text(encoding="utf-8"))
+
+    def test_changed_or_missing_evidence_blocks_replay(self):
+        folder = self.collect()
+        for name in ("raw/RACK.json", "run_data.json", "SHA256SUMS"):
+            path = folder / name
+            original = path.read_bytes()
+            for replacement in (None, original + b" "):
+                if replacement is None:
+                    path.unlink()
+                else:
+                    path.write_bytes(replacement)
+                for flag in ("--pack", "--report"):
+                    with self.subTest(name=name, flag=flag, missing=replacement is None):
+                        self.assertEqual(cli.main([flag, str(folder)]), 3)
+                        self.assertFalse(session.delivery_path(folder).exists())
+                path.write_bytes(original)
+        self.assertEqual(cli.main(["--report", str(folder)]), 0)
+
+    def test_report_symlink_cannot_overwrite_external_file(self):
+        folder = self.collect()
+        target = self.root / "unrelated.md"
+        target.write_text("unmodified")
+        report = folder / report_gen.output_names(folder)[0]
+        report.unlink()
+        try:
+            report.symlink_to(target)
+        except (NotImplementedError, OSError):
+            self.skipTest("文件系统不支持符号链接")
+        self.assertEqual(cli.main(["--pack", str(folder)]), 3)
+        self.assertEqual(target.read_text(), "unmodified")
+        self.assertFalse(session.delivery_path(folder).exists())
+
+    def test_original_entry_points(self):
+        for option in (["--start"], ["--run", "00,03"], ["01_gpu"], ["network"]):
+            args = cli.parse(option + self.options[1:])
+            self.assertFalse(args.functional)
+            self.assertTrue(args.management)
+        self.assertEqual(cli.parse(["--run", "01,comm"] + self.options[1:]).modules, ["01_gpu", "02_comm_nvlink"])
+        folder = self.collect()
+        for option in ("--report", "--finish", "--pack"):
+            for target in ([], [folder.name[8:]], [str(folder)]):
+                self.assertEqual(cli.main([option, *target, "--output", str(self.root)]), 0)
+        self.assertTrue(session.delivery_path(folder).is_file())
+
+    def test_default_start_uses_offline_snapshot(self):
+        with patch.dict("os.environ", {"RACK_DEVICES": str(self.snapshot)}):
+            self.assertEqual(cli.main(["--start", "--output", str(self.root)]), 1)
+        folder, = self.root.glob("session_*")
+        self.assertTrue((folder / "raw/RACK.json").is_file())
+        self.assertFalse((folder / "raw/T01.json").exists())
