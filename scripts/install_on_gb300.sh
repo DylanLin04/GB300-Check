@@ -162,7 +162,7 @@ def main(args):
         raise ValueError("用法为 bash install_on_gb300.sh plan 或 install")
     mode = args[0]
     if mode == "install" and os.geteuid():
-        raise PermissionError("离线补装需要已获授权的 root 权限")
+        raise PermissionError("离线补装需要 sudo -n 安装权限")
     check_platform()
     existing = inventory()
     missing = set(TOOLS) - existing
