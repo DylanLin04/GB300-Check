@@ -119,6 +119,13 @@ def coverage(ctx, trays, offline=()):
     status = "FAIL" if len(valid)>1 else "PASS" if len(valid)==1 and len(domains) == n_trays * 4 and all(all(x) for x in domains) else "UNKNOWN"
     ctx.add("rack","Fabric",status,f"检查 {n_trays * 4} 卡 ClusterUUID 和 Clique，识别 {len(valid)} 个域",
             {"domains":sorted(valid)})
+    configs = [v["expected"] for v in find("fabric", "IMEX")
+               if v.get("source") == "nodes_config.cfg" and v.get("expected")]
+    if configs:
+        sets = {tuple(sorted(h.lower() for h in v)) for v in configs}
+        ctx.add("rack", "IMEX 节点清单", "FAIL" if len(sets) > 1 else "PASS" if len(configs) == n_trays else "UNKNOWN",
+                f"{len(configs)}/{n_trays} 台读到节点文件，共 {len(sets)} 组节点地址",
+                {"node_sets": sorted(sets)})
     for sec, pat, key, num in (("gpu","GPU[0-9]+","driver",72),("gpu","GPU[0-9]+","vbios",72),
                               ("host","system","firmware",18),("software","OS","kernel",18),
                               ("bmc","controller","firmware",18)):
@@ -212,7 +219,98 @@ def active_reason(ctx, snapshot, trays, modules=None, offline=()):
     return ""
 
 
-def limitations(ctx, tray):
+def duplicate_ips(trays):
+    ips = Counter()
+    for tray in trays:
+        for row in tray["rows"]:
+            if row["section"] != "network":
+                continue
+            for value in row["details"].get("ipv4_cidrs") or []:
+                try:
+                    ips[str(ipaddress.IPv4Interface(value).ip)] += 1
+                except (TypeError, ValueError):
+                    continue
+    return {ip for ip, n in ips.items() if n > 1}
+
+
+def _auto_pairs(tray, peer, duplicates):
+    """Both ends must identify one another unambiguously. Never probe a subnet."""
+    def candidates(item):
+        endpoints = {}
+        for row in item["rows"]:
+            data = row["details"]
+            if (row["section"] != "network" or not re.fullmatch(r"mlx5_[0-9]+:[0-9]+", row["device"])
+                    or row["status"] not in ("PASS", "WARN") or data.get("standby")):
+                continue
+            iface, role = data.get("interface"), data.get("role")
+            values = data.get("ipv4_cidrs") or []
+            if (not iface or role not in ("cx8", "bf3") or not isinstance(values, list)
+                    or len(values) != 1 or not isinstance(values[0], str) or "/" not in values[0]):
+                continue
+            try:
+                addr = ipaddress.IPv4Interface(values[0])
+            except ValueError:
+                continue
+            ip, net = addr.ip, addr.network
+            if (ip.is_multicast or ip.is_reserved or ip.is_loopback or ip.is_link_local or ip.is_unspecified
+                    or net.prefixlen in (0, 32) or net.prefixlen < 31 and ip in (net.network_address, net.broadcast_address)):
+                continue
+            endpoints.setdefault((role, net), []).append((iface, str(ip)))
+        return endpoints
+
+    left, right = candidates(tray), candidates(peer)
+    seen = Counter(ip for side in (left, right) for values in side.values() for _, ip in values)
+    peers = {}
+    for key, ends in left.items():
+        if len(ends) != 1 or len(right.get(key, [])) != 1:
+            continue
+        (iface, src), (_, dst) = ends[0], right[key][0]
+        if seen[src] == seen[dst] == 1 and src not in duplicates and dst not in duplicates:
+            peers[iface] = dict(src=src, dst=dst, role=key[0], automatic=True)
+    return peers
+
+
+def tray_reason(ctx, tray):
+    """Isolate a missing or alarmed tray. A reading never serves as its own baseline."""
+    by = index_rows(tray["rows"])
+    master = index_rows(ctx.rows).get(("rack", "T01"), {})
+    if master.get("status") != "PASS":
+        return "无法确认 T01 与第一行地址相符"
+    if ("host", "transport") in by:
+        return by["host", "transport"]["summary"]
+    boot = by.get(("host", "boot_id"), {})
+    if boot.get("status") != "PASS" or not boot["details"].get("boot") or ("host", "reboot") in by:
+        return "未取得稳定的托盘启动标识"
+    rack = index_rows(ctx.rows)
+    for device, key, field in (("托盘启动标识", ("host", "boot_id"), "boot"),
+                               ("计算托盘序列号", ("host", "system"), "serial")):
+        repeated = rack["rack", device]["details"]["duplicates"]
+        if by.get(key, {}).get("details", {}).get(field) in repeated:
+            return device + "重复，避免向同一托盘重复下发"
+    if by.get(("bmc", "SDR"), {}).get("status") == "FAIL":
+        return "BMC 传感器告警，" + by["bmc", "SDR"]["summary"]
+    cpu = by.get(("cpu", "temperature"), {})
+    value = cpu.get("details", {}).get("temperature_c")
+    if cpu.get("status") == "FAIL" or (value is not None and (
+            type(value) not in (int, float) or not 0 < value < 75)):
+        return "CPU 温度异常，" + cpu.get("summary", "无温度记录")
+    for row in tray["rows"]:
+        data = row["details"]
+        if row["section"] == "disk" and data.get("critical_warning") is not None:
+            warning = data["critical_warning"]
+            if type(warning) is not int or warning & 2:
+                return row["device"] + " SMART 温度告警或告警位无效"
+        if row["section"] == "gpu":
+            if data.get("thermal_events"):
+                return row["device"] + " 温度或供电保护已触发"
+            for name, high in (("temperature_c", 65), ("hbm_temperature_c", 75)):
+                v = data.get(name)
+                if v is not None and (type(v) not in (int, float) or not 0 < v < high):
+                    return row["device"] + " 温度异常"
+    return ""
+
+
+def limitations(ctx, tray, *, automatic=False):
     """Map each blocked action to its own unmet prerequisite."""
     by = index_rows(tray["rows"])
     limits = {}
@@ -227,9 +325,33 @@ def limitations(ctx, tray):
             limits.setdefault(module, note)
 
     gpu = ("01_gpu", "02_comm_nvlink")
-    require(gpu, "fabric", "拓扑")
+    comm = ("02_comm_nvlink",) if automatic else gpu
+    if automatic:
+        cpu = by.get(("cpu", "temperature"), {})
+        if cpu.get("status") != "PASS" or cpu.get("details", {}).get("temperature_c") is None:
+            for module in ("05_cpu", "06_memory"):
+                limits[module] = "无法确认 CPU 温度，" + cpu.get("summary", "缺少读数")
+        require(gpu, "gpu", "GPU清单")
+        rack = index_rows(ctx.rows)
+        repeated = rack["rack", "GPU UUID"]["details"]["duplicates"]
+        for i in range(4):
+            card = by.get(("gpu", f"GPU{i}"), {})
+            facts = card.get("details", {})
+            if card.get("status") == "FAIL" or not facts.get("uuid") or not re.search(
+                    r"\bG?B300\b", str(facts.get("model")), re.I) or facts.get("uuid") in repeated:
+                for module in gpu:
+                    limits.setdefault(module, f"GPU{i} 异常或身份不明，" + card.get("summary", "未识别"))
+            if any(facts.get(k) is None for k in ("temperature_c", "hbm_temperature_c")):
+                for module in gpu:
+                    limits.setdefault(module, f"GPU{i} 无法读取核心或 HBM 温度，" + card.get("summary", "无记录"))
+            require(comm, "fabric", f"GPU{i}")
+        for name in ("Fabric", "IMEX 节点清单"):
+            record = rack.get(("rack", name))
+            if record and record["status"] == "FAIL":
+                require(comm, "rack", name, record)
+    require(comm, "fabric", "拓扑")
     for index in range(4):
-        require(gpu, "nvlink", f"GPU{index}")
+        require(comm, "nvlink", f"GPU{index}")
     for device in ("Grace", "online", "CPU0", "CPU1"):
         require(("05_cpu", "06_memory"), "cpu", device)
     for device in ("RAM", "NUMA0", "NUMA1"):
@@ -253,7 +375,7 @@ def limitations(ctx, tray):
     return limits
 
 
-def plan(tray, site, idx, *, peer=None):
+def plan(tray, site, idx, *, peer=None, automatic=False, duplicates=()):
     by = index_rows(tray["rows"])
     disks, ports = [], []
     for row in tray["rows"]:
@@ -271,8 +393,12 @@ def plan(tray, site, idx, *, peer=None):
             target.update(skip_reason=data["skip_reason"] if _unavailable(row) else "prerequisite",
                           skip_note=f'{row["device"]} 清点未通过，{row["summary"]}')
     peers = {}
-    if peer and peer["tray"] == TRAYS[idx ^ 1]:
-        # Both endpoints must have an identified, selected, ready IP interface.
+    if peer and peer["tray"] != TRAYS[idx ^ 1]:
+        peer = None
+    if peer and automatic:
+        peers = _auto_pairs(tray, peer, duplicates)
+    elif peer:
+        # Old explicit address lists used identical interface names on each tray.
         live = {row["details"].get("interface"): row["details"].get("role") for row in peer["rows"]
                 if row["section"] == "network" and row["status"] in ("PASS", "WARN")
                 and not row["details"].get("standby")}
@@ -281,8 +407,14 @@ def plan(tray, site, idx, *, peer=None):
                  if name in local and live.get(name) == pair["role"]}
     imex = by.get(("fabric", "IMEX"), {})
     skip = imex.get("status") != "PASS"
+    if automatic:
+        for port in ports:
+            if port.get("interface") and port["interface"] not in peers and not port.get("skip_reason") and not port.get("standby"):
+                note = port.get("ipv4_note") or ("相邻托盘不在本次范围或未就绪" if not peer
+                                               else "未找到同类同网段的唯一对端，或整柜存在重复 IP")
+                port.update(skip_note=note + "，未发包", skip_reason="prerequisite")
     return dict(boot=by["host","boot_id"]["details"]["boot"], authorized=True,
                 skip_nccl="无法确认 IMEX，跳过本托盘 NCCL。" + imex.get("summary", "无记录") if skip else "",
                 nccl_reason=imex["details"]["skip_reason"] if _unavailable(imex) else "prerequisite" if skip else "",
-                uuids=[by["gpu",f"GPU{i}"]["details"]["uuid"] for i in range(4)],
+                uuids=[by.get(("gpu", f"GPU{i}"), {}).get("details", {}).get("uuid") for i in range(4)],
                 facts=dict(disks=disks,ports=ports), peers=peers)
