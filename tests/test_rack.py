@@ -1,5 +1,6 @@
 """Offline end-to-end rack runs. All commands, boot IDs and transport are synthetic."""
 from contextlib import redirect_stderr, redirect_stdout
+import csv
 import datetime as dt
 import io
 import json
@@ -58,6 +59,8 @@ class RackRun(unittest.TestCase):
             ctx.add(section, device, status, "模拟记录", kwargs)
 
         issue = self.fault if i == 17 else ""
+        if self.fault == "read_error" and i == 2:
+            raise RuntimeError("模拟独立只读进程异常")
         add("host", "boot_id", boot=boot(0 if issue == "duplicate" else i))
         add("host", "system", serial=f"tray{i}", firmware="1.0", model="GB300")
         add("software", "OS", kernel="test", page_size=65536)
@@ -71,7 +74,9 @@ class RackRun(unittest.TestCase):
             add("cpu", f"CPU{socket}", model="Grace")
             add("memory", f"NUMA{socket}", memory_gib=450)
         add("gpu", "GPU清单", count=4)
-        if i == 1 and self.fault == "missing_imex":
+        if i == 1 and self.fault == "imex_query":
+            ctx.add("fabric", "IMEX", "UNKNOWN", "IMEX 查询退出码 1", dict(query_failed=True))
+        elif i == 1 and self.fault == "missing_imex":
             ctx.add("fabric", "IMEX", "SKIP", "缺少 nvidia-imex-ctl",
                     dict(skip_reason="missing_tool", skip_note="缺少 nvidia-imex-ctl"))
         else:
@@ -86,10 +91,33 @@ class RackRun(unittest.TestCase):
         add("disk", "inventory")
         for j in range(3):
             add("disk", f"nvme{j}", model="disk", namespace=f"nvme{j}n1", serial=f"disk{i}-{j}", firmware="1.0")
+        if i == 2 and self.fault in ("topo", "counter", "link"):
+            by = app.preflight.index_rows(ctx.rows)
+            if self.fault == "topo":
+                by["fabric", "拓扑"].update(status="SKIP", summary="不支持拓扑查询")
+            else:
+                link = by["nvlink", "GPU0"]
+                link.update(status="UNKNOWN", summary="缺少链路计数")
+                if self.fault == "link":
+                    link["details"]["active_links"] = 17
+        if issue == "disk_temperature":
+            ctx.rows[-1].update(status="FAIL", summary="SMART 温度告警")
+            ctx.rows[-1]["details"]["critical_warning"] = 3
         add("network", "inventory", "FAIL" if issue == "ports" else "PASS")
         for j in range(6):
             add("network", f"mlx5_{j}:1", interface=f"net{j}", role="cx8" if j < 4 else "bf3",
                 serial=f"cx{i}-{j}" if j < 4 else f"bf3{i+1}", firmware="1.0")
+        if i == 2 and self.fault in ("bad_disk", "bad_controller", "bad_port", "no_lscpu"):
+            by = app.preflight.index_rows(ctx.rows)
+            if self.fault == "bad_disk":
+                by["disk", "nvme1"].update(status="UNKNOWN", summary="nvme 查询超时")
+            if self.fault == "bad_controller":
+                by["disk", "inventory"].update(status="SKIP", summary="缺少 lsblk")
+                by["disk", "nvme0"]["details"]["serial"] = ""
+            if self.fault == "bad_port":
+                by["network", "mlx5_1:1"].update(status="FAIL", summary="物理链路异常")
+            if self.fault == "no_lscpu":
+                by["cpu", "online"].update(status="SKIP", summary="缺少 lscpu", details={})
         return ctx.finish()
 
     def fetch(self, i, hosts, local=False, active=None, **opts):
@@ -105,28 +133,45 @@ class RackRun(unittest.TestCase):
         self.assertEqual(active["uuids"], cards(i))
         self.assertEqual(len(active["facts"]["disks"]), 3)
         self.assertEqual(len(active["facts"]["ports"]), 6)
-        if not self.scoped:
+        if not self.scoped and self.fault not in ("ports", "bad_port") and "08_network" in active["modules"]:
             self.assertEqual(len(active["peers"]), 6)
             self.assertEqual(active["peers"]["net0"]["dst"], f"10.10.0.{(i ^ 1)+1}")
         self.plans[i] = active
         self.active.append(i)
         ctx = Context(f"T{i+1:02d}", hosts[i], hosts)
+        if i == 2 and self.fault == "transport":
+            ctx.add("function", "transport", "UNKNOWN", "模拟主动 SSH 超时")
+            return ctx.finish()
         result = gate.run(ctx, SimpleNamespace(run=self.simulate_host), "", active)
         if self.after_tray:
             self.after_tray(i, self.root / "snapshot.json")
         return result
 
-    @staticmethod
-    def simulate_host(facts, peers, modules):
-        names = [f"cpu/core{j}" for j in range(144)] + ["memory/node0", "memory/node1"]
-        names.extend("nvme/" + d["device"] for d in facts["disks"])
-        names.extend("icmp/" + iface for iface in peers)
-        return [dict(item=name, status="PASS", detail="模拟记录") for name in names]
+    def simulate_host(self, facts, peers, modules):
+        names = []
+        if "05_cpu" in modules:
+            names.extend(f"cpu/core{j}" for j in range(144))
+        if "06_memory" in modules:
+            names.extend(["memory/node0", "memory/node1"])
+        rows = [dict(item=name, status="PASS", detail="模拟记录") for name in names]
+        for module, kind, prefix, key in (("07_storage", "disks", "nvme/", "device"),
+                                          ("08_network", "ports", "icmp/", "interface")):
+            if module not in modules:
+                continue
+            for dev in facts[kind]:
+                reason = dev.get("skip_note")
+                if kind == "ports" and dev[key] not in peers:
+                    reason = reason or "没有可用对端"
+                rows.append(dict(item=prefix+dev[key], status="SKIP" if reason else "PASS",
+                                 detail=reason or "模拟记录"))
+        if self.fault == "host_error" and self.active[-1] == 2:
+            rows[-1].update(status="UNKNOWN", detail="ping 执行异常，退出码 2")
+        return rows
 
     def gpu(self, ctx, source, mode, ids, key):
         self.actions.append((ctx.tray, mode, ids))
         ctx.raw[key] = {"simulated": True}
-        if self.fault == "math" and key == "once_GPU1":
+        if self.fault == "math" and key == "once_GPU1" and ctx.tray == "T01":
             return "FAIL", "计算错误", {}
         if self.fault == "missing_library" and mode == "nccl" and ctx.tray == "T02":
             return "SKIP", "缺少 libnccl.so.2，不支持此项", dict(unavailable="nccl", skip_reason="missing_tool")
@@ -175,8 +220,9 @@ class RackRun(unittest.TestCase):
         with patch.object(app.sys, "platform", "linux"), patch.object(app.deploy, "fetch", self.fetch), \
              patch.object(Context, "read", read), patch.object(Context, "cmd", command), \
              patch.object(gate, "tiny_once", self.gpu), patch("subprocess.Popen", side_effect=AssertionError("设备操作")), \
-             redirect_stdout(io.StringIO()):
+             redirect_stdout(io.StringIO()) as output:
             rc = app.collect(args)
+        self.stdout = output.getvalue()
         folder, = out.glob("session_*")
         doc = json.loads((folder / "run_data.json").read_text(encoding="utf-8"))
         self.assertCountEqual(self.reads, [] if blocked else set(range(18)) - self.exclude)
@@ -215,10 +261,14 @@ class RackRun(unittest.TestCase):
         self.assertEqual(session.replay(self.folder), "INCOMPLETE")
         self.assertTrue(any(r["device"] == "maintenance" and r["tray"] == "T18" for r in self.result))
 
-    def test_network_fault_kept_in_result_but_independent_of_gpu_only(self):
+    def test_network_inventory_fault_affects_only_its_network_and_peer(self):
         self.fault = "ports"
         self.assertEqual(self.invoke(), 2)
-        self.assertFalse(self.active)
+        self.assertEqual(self.active, list(range(18)))
+        self.assertEqual(len(self.actions), 90)
+        self.assertNotIn("08_network", self.plans[17]["modules"])
+        self.assertEqual(self.plans[16]["peers"], {})
+        self.assertIn("network/inventory", self.stdout)
         self.args[:1] = ["--run", "01,02"]
         self.assertEqual(self.invoke(), 2)
         self.assertEqual(len(self.actions), 90)
@@ -391,7 +441,7 @@ class RackRun(unittest.TestCase):
     def test_faults_before_active_phase(self):
         for fault, expected in (("offline", 1), ("first_offline", 1), ("bad_imex", 1),
                                 ("duplicate", 2), ("uuid", 2), ("domain", 2),
-                                ("driver", 2), ("wrong_head", 2), ("hot", 1), ("alarm", 2)):
+                                ("driver", 2), ("wrong_head", 2), ("hot", 1), ("alarm", 2), ("disk_temperature", 2)):
             with self.subTest(fault=fault):
                 self.fault = fault
                 self.assertEqual(self.invoke(), expected)
@@ -457,7 +507,73 @@ class RackRun(unittest.TestCase):
         self.assertEqual(len(self.actions), 11)
         self.assertEqual(self.actions[-1], ("T03", "matrix", [cards(2)[0]]))
         self.assertTrue(any(r["device"] == "stop" and r["tray"] == "T03" for r in self.result))
+
+    def test_one_matrix_failure_preserves_failure_and_other_actions(self):
         self.fault = "math"
         self.assertEqual(self.invoke(), 2)
-        self.assertEqual(self.active, [0])
-        self.assertEqual(len(self.actions), 2)
+        self.assertEqual(self.active, list(range(18)))
+        self.assertEqual(len(self.actions), 89)
+        self.assertNotIn(("T01", "nccl", cards(0)), self.actions)
+        self.assertIn(("T01", "matrix", [cards(0)[3]]), self.actions)
+        self.assertEqual(self.actions[-1], ("T18", "nccl", cards(17)))
+        self.assertEqual(session.replay(self.folder), "FAIL")
+        self.assertIn("计算错误", self.stdout)
+        with next(self.folder.glob("*补测清单*.csv")).open(encoding="utf-8-sig") as f:
+            rows = list(csv.DictReader(f))
+        self.assertTrue(any(r["部件"] == "GPU1" and r["状态"] == "FAIL" for r in rows))
+        self.assertTrue(any(r["部件"] == "NCCL" and r["状态"] == "SKIP" for r in rows))
+
+    def test_local_gaps_do_not_cancel_downstream_modules_or_rack(self):
+        for fault, reason in (("bad_disk", "nvme 查询超时"), ("bad_controller", "缺少 lsblk"),
+                              ("bad_port", "物理链路异常"), ("no_lscpu", "缺少 lscpu"),
+                              ("host_error", "ping 执行异常"), ("imex_query", "IMEX 查询退出码")):
+            with self.subTest(fault=fault):
+                self.fault = fault
+                self.assertEqual(self.invoke(), 2 if fault == "bad_port" else 1)
+                self.assertEqual(self.active, list(range(18)))
+                self.assertEqual(len(self.actions), 89 if fault == "imex_query" else 90)
+                self.assertIn(reason, self.stdout)
+                self.assertIn("补测清单", self.stdout)
+                if fault == "bad_controller":
+                    self.assertNotIn("07_storage", self.plans[2]["modules"])
+                    self.assertIn("07_storage", self.plans[3]["modules"])
+                if fault == "no_lscpu":
+                    self.assertFalse({"05_cpu", "06_memory"}.intersection(self.plans[2]["modules"]))
+                if fault == "bad_disk":
+                    records = self.plans[2]["facts"]["disks"]
+                    self.assertEqual([d.get("skip_reason") for d in records], [None, "prerequisite", None])
+                if fault == "bad_port":
+                    for i in (2, 3):
+                        self.assertNotIn("net1", self.plans[i]["peers"])
+                        self.assertEqual(len(self.plans[i]["peers"]), 5)
+
+    def test_missing_link_counters_and_topology_differ_from_unverified_links(self):
+        for self.fault in ("topo", "counter"):
+            with self.subTest(fault=self.fault):
+                self.assertEqual(self.invoke(), 1)
+                self.assertEqual(len(self.actions), 85)
+                self.assertNotIn("01_gpu", self.plans[2]["modules"])
+                self.assertNotIn("02_comm_nvlink", self.plans[2]["modules"])
+                self.assertIn("07_storage", self.plans[2]["modules"])
+                self.assertEqual(self.actions[-1], ("T18", "nccl", cards(17)))
+        self.fault = "link"
+        self.assertEqual(self.invoke(), 1)
+        self.assertFalse(self.active)
+
+    def test_read_error_does_not_lose_other_trays_or_defeat_identity_checks(self):
+        self.fault = "read_error"
+        self.assertEqual(self.invoke(), 1)
+        self.assertIn("只读采集异常 RuntimeError", self.stdout)
+        self.assertFalse(self.actions)
+        self.assertTrue(any(r["tray"] == "T18" and r["device"] == "GPU3" and r["status"] == "PASS"
+                            for r in self.result))
+
+    def test_unconfirmed_active_transport_stops_and_distinguishes_unknown(self):
+        self.fault = "transport"
+        self.assertEqual(self.invoke(), 1)
+        self.assertEqual(self.active, [0, 1, 2])
+        self.assertEqual(len(self.actions), 10)
+        nccl = {r["tray"]:r for r in self.result if r["device"] == "NCCL"}
+        self.assertEqual(nccl["T03"]["status"], "UNKNOWN")
+        self.assertEqual(nccl["T04"]["status"], "SKIP")
+        self.assertIn("模拟主动 SSH 超时", nccl["T18"]["summary"])
