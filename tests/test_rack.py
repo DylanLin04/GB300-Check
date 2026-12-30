@@ -46,7 +46,7 @@ class RackRun(unittest.TestCase):
 
     def inventory(self, i):
         ctx = Context(f"T{i+1:02d}", self.hosts[i], self.hosts)
-        if i == 17 and self.fault == "offline":
+        if (i == 17 and self.fault == "offline") or (i == 0 and self.fault == "first_offline"):
             ctx.add("host", "transport", "UNKNOWN", "模拟失联")
             return ctx.finish()
 
@@ -67,7 +67,11 @@ class RackRun(unittest.TestCase):
             add("cpu", f"CPU{socket}", model="Grace")
             add("memory", f"NUMA{socket}", memory_gib=450)
         add("gpu", "GPU清单", count=4)
-        add("fabric", "IMEX")
+        if i == 1 and self.fault == "missing_imex":
+            ctx.add("fabric", "IMEX", "SKIP", "缺少 nvidia-imex-ctl",
+                    dict(skip_reason="missing_tool", skip_note="缺少 nvidia-imex-ctl"))
+        else:
+            add("fabric", "IMEX", "UNKNOWN" if issue == "bad_imex" else "PASS")
         add("fabric", "拓扑")
         for j, uid in enumerate(cards(0 if issue == "uuid" else i)):
             add("gpu", f"GPU{j}", uuid=uid, model="GB300", serial=f"gpu{i}-{j}",
@@ -114,6 +118,8 @@ class RackRun(unittest.TestCase):
         ctx.raw[key] = {"simulated": True}
         if self.fault == "math" and key == "once_GPU1":
             return "FAIL", "计算错误", {}
+        if self.fault == "missing_library" and mode == "nccl" and ctx.tray == "T02":
+            return "SKIP", "缺少 libnccl.so.2，不支持此项", dict(unavailable="nccl", skip_reason="missing_tool")
         return "PASS", "模拟结果", {}
 
     def invoke(self, active=True, blocked=False):
@@ -187,13 +193,34 @@ class RackRun(unittest.TestCase):
             session.replay(self.folder)
 
     def test_faults_before_active_phase(self):
-        for fault, expected in (("offline", 1), ("duplicate", 2), ("uuid", 2), ("domain", 2),
+        for fault, expected in (("offline", 1), ("first_offline", 1), ("bad_imex", 1),
+                                ("duplicate", 2), ("uuid", 2), ("domain", 2),
                                 ("driver", 2), ("wrong_head", 2), ("hot", 1), ("alarm", 2)):
             with self.subTest(fault=fault):
                 self.fault = fault
                 self.assertEqual(self.invoke(), expected)
                 self.assertFalse(self.active)
                 self.assertFalse(self.actions)
+
+    def test_localized_skips_continue_and_survive_replay(self):
+        for fault in ("missing_imex", "missing_library"):
+            with self.subTest(fault=fault):
+                self.fault = fault
+                self.assertEqual(self.invoke(), 1)
+                self.assertEqual(self.active, list(range(18)))
+                self.assertEqual(self.actions[-1], ("T18", "nccl", cards(17)))
+                self.assertIn(("T02", "matrix", [cards(1)[3]]), self.actions)
+                if fault == "missing_imex":
+                    self.assertNotIn(("T02", "nccl", cards(1)), self.actions)
+                skipped = [r for r in self.result if r["device"] == "NCCL" and r["status"] == "SKIP"]
+                self.assertEqual([r["tray"] for r in skipped], ["T02"])
+                self.assertEqual(skipped[0]["details"]["skip_reason"], "missing_tool")
+                self.assertFalse(any(r["device"] == "stop" for r in self.result))
+                with redirect_stdout(io.StringIO()):
+                    self.assertEqual(session.replay(self.folder, True), "INCOMPLETE")
+                report = next(self.folder.glob("*总结报告*.md")).read_text()
+                self.assertIn("缺少工具", report)
+                self.assertTrue(session.delivery_path(self.folder).is_file())
 
     def test_interlock_and_snapshot_age(self):
         for extra, expected in ((dict(operation_permitted=False), 1), (dict(operation_permitted=None), 1),
