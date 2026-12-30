@@ -6,6 +6,7 @@
 /configs/*.json
 !/configs/*.example.json
 !/configs/gb300_theoretical_specs.json
+!/configs/apt_arm64.json
 /.env
 /.local/
 *.pem
