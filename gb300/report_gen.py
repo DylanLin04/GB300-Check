@@ -1,4 +1,4 @@
-"""Session reports for GB300 NVL72 checks, adapted from GB300-Test report_gen."""
+"""GB300 NVL72 rack reports and per-tray follow-up checklists."""
 import csv
 import html
 import re
