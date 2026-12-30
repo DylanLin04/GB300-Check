@@ -111,6 +111,40 @@ class TransportTest(unittest.TestCase):
         compile(active, "controller.py", "exec")
         self.assertIn(b"signal.alarm(36)", active)
 
+    def test_remote_privilege_is_explicit_and_noninteractive(self):
+        for env, expected, opts in (({"SSH_USER": "root"}, "timeout", ["-l", "root"]),
+                                    ({"GB300_SUDO": "1"}, "sudo -n -- timeout", []),
+                                    ({}, "timeout", [])):
+            with patch.dict("os.environ", env, clear=True), patch.object(transport.subprocess, "run",
+                    return_value=subprocess.CompletedProcess([], 1, b"", b"sudo: a password is required")) as call:
+                profile, note = transport._probe("first")
+                self.assertIn("sudo -n", note)
+                self.assertFalse(profile)
+                transport.fetch(0, ["first"])
+                transport.fetch(0, ["first"], active={})
+                for command in call.call_args_list:
+                    args = command.args[0]
+                    self.assertTrue(args[-1].startswith(expected + " -k 1 "))
+                    self.assertEqual(args[len(transport.SSH):-2], opts)
+                    self.assertEqual(args[-2], "first")
+                    self.assertNotIn("-S", args[-1])
+                self.assertEqual([c.kwargs["timeout"] for c in call.call_args_list], [16, 115, 42])
+        with patch.dict("os.environ", {"GB300_SUDO": "yes"}), self.assertRaises(ValueError):
+            transport._probe("first")
+
+    def test_read_only_payload_propagates_only_inventory_options(self):
+        imex = ["imex01", "imex02"]
+        rules = [{"role": "cx8", "rate_gbps": 400}]
+        source = transport.payload("T01", "h1", ["h1", "h2"], imex_hosts=imex, port_rules=rules)
+        first = source.split(b"result=worker.inspect")[0]
+        scope = {}
+        with patch("signal.alarm"):
+            exec(compile(first, "probe", "exec"), scope)
+        self.assertEqual(scope["ctx"].hosts, ["h1", "h2"])
+        self.assertEqual(scope["ctx"].imex_hosts, imex)
+        self.assertEqual(scope["ctx"].port_rules, rules)
+        self.assertIn(b"signal.alarm(105)", first)
+
     def test_probe_evidence_missing_downgraded(self):
         record = dict(tray="T01", host="first", raw={}, started="t", finished="t",
                       rows=[dict(tray="T01", section="host", device="cpu", details={}, status="PASS",
