@@ -102,7 +102,8 @@ def _host_once(ctx, functional, plan, modules):
     prefixes = {prefix for module, prefix in HOST_ITEMS.items() if module in modules}
     reason = "主机项目未返回记录"
     try:
-        rows = functional.run(plan["facts"], plan["peers"], modules)
+        options = {"sudo": ctx.sudo} if getattr(ctx, "allow_sudo", False) else {}
+        rows = functional.run(plan["facts"], plan["peers"], modules, **options)
         if not isinstance(rows, list):
             raise ValueError
     except Exception as exc:
@@ -134,6 +135,8 @@ def _host_once(ctx, functional, plan, modules):
     ctx.raw["host_once"] = captured
     for row in captured:
         details = {"skip_reason": row["skip_reason"]} if row.get("skip_reason") else {}
+        if row.get("skip_reason") == "permission" and row["status"] == "SKIP":
+            row["status"] = "UNKNOWN"
         ctx.add("function", row["item"], row["status"], row["detail"], details, "host_once")
     return next((r["detail"] for r in captured if r.get("stop_tray")), "")
 
@@ -180,7 +183,10 @@ def run(ctx, functional, source, plan):
     stop = _guard_reason(ctx, ids, "gate_initial")
     if stop:
         _skipped(ctx, modules, stop)
-        ctx.add("function", "stop", "UNKNOWN", stop, {"tray_only": True})
+        details = {"tray_only": True}
+        if "权限不足" in stop:
+            details["skip_reason"] = "permission"
+        ctx.add("function", "stop", "UNKNOWN", stop, details)
         return ctx.finish()
     local_skip = _host_once(ctx, functional, plan, modules) if HOST_MODULES.intersection(modules) else ""
     uncertain = False
@@ -215,5 +221,8 @@ def run(ctx, functional, source, plan):
     if not stop:
         stop = _guard_reason(ctx, ids, "gate_after")
     if stop:
-        ctx.add("function", "stop", "UNKNOWN", stop, {"tray_only": not uncertain})
+        details = {"tray_only": not uncertain}
+        if "权限不足" in stop:
+            details["skip_reason"] = "permission"
+        ctx.add("function", "stop", "UNKNOWN", stop, details)
     return ctx.finish()
