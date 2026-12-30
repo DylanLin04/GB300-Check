@@ -10,17 +10,19 @@ import threading
 import time
 from urllib.parse import urlsplit
 
-MAX_REQUESTS = 48
-TIME_LIMIT = 12
+MAX_REQUESTS = 512
+TIME_LIMIT = 120
+SOCKET_TIMEOUT = 5
 MAX_BYTES = 256 * 1024
+MAX_TOTAL_BYTES = 32 * 1024 * 1024
 ROOT = "/redfish/v1/"
-LIMITS = {"Managers": 2, "Systems": 2, "Processors": 4, "Memory": 12, "Storage": 4,
-          "Drives": 6, "NetworkInterfaces": 6, "PCIeDevices": 10, "Chassis": 2}
+LIMITS = {"Managers": 8, "Systems": 8, "Processors": 32, "Memory": 64, "Storage": 16,
+          "Drives": 32, "NetworkInterfaces": 32, "PCIeDevices": 128, "Chassis": 64}
 CHILDREN = {"Systems": ("Processors", "Memory", "Storage", "NetworkInterfaces", "PCIeDevices", "Chassis"),
             "Chassis": ("Drives", "PCIeDevices"), "Storage": ("Drives",)}
 KEYS = {"Id": "id", "Model": "model", "Manufacturer": "manufacturer", "SerialNumber": "serial",
         "PartNumber": "part_number", "FirmwareVersion": "firmware", "BiosVersion": "bios",
-        "PowerState": "power_state", "TotalCores": "cores", "ProcessorType": "processor_type",
+        "ManagerType": "manager_type", "PowerState": "power_state", "TotalCores": "cores", "ProcessorType": "processor_type",
         "CapacityMiB": "capacity_mib", "MemoryDeviceType": "memory_type", "CapacityBytes": "capacity_bytes",
         "MediaType": "media_type", "Protocol": "protocol", "Revision": "revision",
         "OperatingSpeedMhz": "speed_mhz", "DeviceType": "device_type"}
@@ -84,6 +86,30 @@ def _path(ref, origin, kind, member):
     return ROOT + "/".join(tokens)
 
 
+def _next_page(link, origin, kind, collection):
+    """Allow only a cursor for the very same collection, never a new endpoint."""
+    if not isinstance(link, str) or len(link) > 1024:
+        raise ValueError
+    uri, _, query = link.partition("?")
+    if uri and _path({"@odata.id": uri}, origin, kind, False) != collection:
+        raise ValueError
+    names = set()
+    for field in query.split("&"):
+        name, _, value = field.partition("=")
+        name = name.replace("%24", "$")
+        if name in names or name not in ("$skip", "$top", "$skiptoken"):
+            raise ValueError
+        if name == "$skiptoken":
+            if not re.fullmatch(r"[A-Za-z0-9._~-]{1,256}", value):
+                raise ValueError
+        elif not re.fullmatch(r"[0-9]{1,6}", value) or int(value) == 0:
+            raise ValueError
+        names.add(name)
+    if len(names & {"$skip", "$skiptoken"}) != 1:
+        raise ValueError
+    return collection + "?" + query
+
+
 def _safe_fields(doc, secrets):
     def clean(value, number=False):
         if number:
@@ -99,6 +125,8 @@ def _safe_fields(doc, secrets):
 
     numeric = {"cores", "capacity_mib", "capacity_bytes", "speed_mhz"}
     fields = {name: clean(doc.get(key), name in numeric) for key, name in KEYS.items()}
+    if type(doc.get("Replaceable")) is bool:
+        fields["replaceable"] = doc["Replaceable"]
     state = doc.get("Status")
     if isinstance(state, dict):
         for key, name in (("State", "state"), ("Health", "health"), ("HealthRollup", "rollup")):
@@ -134,23 +162,28 @@ def _walk(rows, url, user, password, ca_file, end):
         raise ValueError
     key = base64.b64encode((user + ":" + password).encode()).decode("ascii")
     context = ssl.create_default_context(cafile=ca_file or None)
-    conn = http.client.HTTPSConnection(*origin, timeout=2, context=context)
-    seen, reported = set(), set()
+    conn = http.client.HTTPSConnection(*origin, timeout=SOCKET_TIMEOUT, context=context)
+    scheduled, reported, capped = set(), set(), set()
+    requests = total_bytes = 0
     counts = collections.Counter()
+    queued_members = collections.Counter()
+    page_members = collections.defaultdict(set)
+    totals = {}
     pending = collections.deque()
 
     def budget():
         remaining = end - time.monotonic()
         if remaining <= 0:
             raise _Stop("达到单机时间上限")
-        conn.timeout = min(2, remaining)
+        conn.timeout = min(SOCKET_TIMEOUT, remaining)
         if conn.sock is not None:
             conn.sock.settimeout(conn.timeout)
 
     def get(path):
-        if len(seen) >= MAX_REQUESTS:
+        nonlocal requests, total_bytes
+        if requests >= MAX_REQUESTS:
             raise _Stop("达到单机请求上限")
-        seen.add(path)
+        requests += 1
         budget()
         if conn.sock is None:
             conn.connect()
@@ -168,6 +201,9 @@ def _walk(rows, url, user, password, ca_file, end):
                 chunk = response.read1(min(16384, MAX_BYTES + 1 - len(raw)))
                 if not chunk:
                     break
+                total_bytes += len(chunk)
+                if total_bytes > MAX_TOTAL_BYTES:
+                    raise _Stop("达到单机响应总量上限")
                 raw.extend(chunk)
             if len(raw) > MAX_BYTES:
                 raise _Unavailable("响应超过 256 KiB")
@@ -182,36 +218,77 @@ def _walk(rows, url, user, password, ca_file, end):
         counts["gap"] += 1
         rows.append((f"{kind}/gap{counts['gap']}", "UNKNOWN", message, {}))
 
-    def enqueue(kind, ref, members=False):
-        refs = ref if isinstance(ref, list) else [ref]
-        if not refs:
-            gap(kind, "设备清单为空")
+    def cap(kind):
+        if kind not in capped:
+            gap(kind, f"超出该类枚举上限 {LIMITS[kind]}，清单不完整")
+            capped.add(kind)
+
+    def queue(kind, path, leaf=False):
+        if path in scheduled:
             return
+        if leaf:
+            if queued_members[kind] >= LIMITS[kind]:
+                cap(kind)
+                return
+            queued_members[kind] += 1
+        scheduled.add(path)
+        pending.append((kind, path, leaf))
+
+    def enqueue(kind, ref, local=None):
+        refs = ref if isinstance(ref, list) else [ref]
         if len(refs) > LIMITS[kind]:
-            gap(kind, "超出该类枚举上限，清单不完整")
-        local = set()
+            cap(kind)
+        leaf = isinstance(ref, list)
+        if local is None:
+            local = set()
         for entry in refs[:LIMITS[kind]]:
             try:
-                leaf = members or isinstance(ref, list)
                 path = _path(entry, origin, kind, leaf)
                 if path in local:
                     gap(kind, "资源链接重复，数量无法确认")
                     continue
                 local.add(path)
-                pending.append((kind, path, leaf))
+                queue(kind, path, leaf)
             except ValueError:
                 gap(kind, "缺少或拒绝非标准、跨域设备链接")
 
+    def collection(kind, path, doc):
+        base = path.partition("?")[0]
+        members = doc.get("Members")
+        if not isinstance(members, list):
+            gap(kind, "资源集合缺少 Members")
+            return
+        if "Members@odata.count" in doc:
+            count = doc["Members@odata.count"]
+            if type(count) is not int or count < 0 or totals.setdefault(base, count) != count:
+                gap(kind, "分页清单总数无效或发生变化")
+        local = page_members[base]
+        before = len(local)
+        enqueue(kind, members, local)
+        link = doc.get("Members@odata.nextLink", doc.get("@odata.nextLink"))
+        if link is not None:
+            try:
+                page = _next_page(link, origin, kind, base)
+                if page in scheduled or len(local) == before:
+                    gap(kind, "分页链接重复或无新设备，清单不完整")
+                elif len(local) >= LIMITS[kind]:
+                    cap(kind)
+                else:
+                    queue(kind, page)
+            except ValueError:
+                gap(kind, "拒绝非标准或跨集合的分页链接，清单不完整")
+        elif totals.get(base, len(local)) != len(local):
+            gap(kind, "清单数目与声明总数不符")
+        elif not local and (kind in ("Managers", "Systems", "Chassis") or totals.get(base) != 0):
+            # A daughterboard may explicitly have no drives or PCIe devices.
+            # A missing class across the whole controller is still reported below.
+            gap(kind, "未取得有效设备清单")
+
     for kind in ("Managers", "Systems"):
-        pending.append((kind, ROOT + kind, False))
+        queue(kind, ROOT + kind)
     try:
         while pending:
             kind, path, leaf = pending.popleft()
-            if path in seen:
-                continue
-            if leaf and counts[kind] >= LIMITS[kind]:
-                gap(kind, "超出该类枚举上限")
-                continue
             try:
                 doc = get(path)
             except _HttpSkip as exc:
@@ -229,18 +306,16 @@ def _walk(rows, url, user, password, ca_file, end):
                 rows.append((f"{kind}/gap{counts['gap']}", "SKIP",
                              f"控制器不支持读取此资源（HTTP {exc.status}），已跳过", details))
                 continue
+            except TimeoutError:
+                conn.close()
+                gap(kind, "读取超时，未重试此资源")
+                continue
             except (_Unavailable, ValueError, RecursionError) as exc:
                 conn.close()
                 gap(kind, str(exc) if isinstance(exc, _Unavailable) else "无效 JSON")
                 continue
             if not leaf:
-                members = doc.get("Members")
-                if not isinstance(members, list):
-                    gap(kind, "资源集合缺少 Members")
-                    continue
-                if doc.get("Members@odata.nextLink") or doc.get("Members@odata.count", len(members)) != len(members):
-                    gap(kind, "清单未完整返回，未请求分页")
-                enqueue(kind, members, members=True)
+                collection(kind, path, doc)
                 continue
             counts[kind] += 1
             reported.add(kind)
@@ -250,6 +325,9 @@ def _walk(rows, url, user, password, ca_file, end):
             if status == "UNKNOWN":
                 title += "；缺少可核实的型号、状态或关键字段"
             rows.append((f"{kind}{counts[kind]:02d}", status, title, data))
+            if kind == "Systems":
+                # Systems.Links.Chassis may name just the main board.
+                queue("Chassis", ROOT + "Chassis")
             links = doc.get("Links") if isinstance(doc.get("Links"), dict) else {}
             for child in CHILDREN.get(kind, ()):
                 ref = doc.get(child) or links.get(child)
