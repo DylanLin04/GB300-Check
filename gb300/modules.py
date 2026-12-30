@@ -11,11 +11,7 @@ import subprocess
 import sys
 import time
 
-SKIP_REASONS = ("permission", "unsupported", "missing_tool")
-
-
-def _can_continue(row):
-    return row["status"] == "PASS" or (row["status"] == "SKIP" and row.get("skip_reason") in SKIP_REASONS)
+SKIP_REASONS = ("permission", "unsupported", "missing_tool", "prerequisite")
 
 
 def _row(item, status, detail, skip_reason=None):
@@ -55,6 +51,32 @@ def _one_page(node):
     return "INCOMPLETE", "单页写读一致，无法证明分配在目标 NUMA 节点"
 
 
+def _error(item, exc):
+    if isinstance(exc, PermissionError):
+        return _row(item, "SKIP", "权限不足，无法执行本项检查", "permission")
+    if isinstance(exc, NotImplementedError) or (
+            isinstance(exc, OSError) and exc.errno in (errno.ENOSYS, errno.EOPNOTSUPP)):
+        return _row(item, "SKIP", "当前环境不支持本项检查", "unsupported")
+    kind = type(exc).__name__
+    if isinstance(exc, OSError) and exc.errno:
+        kind += f" errno={exc.errno}"
+    return _row(item, "INCOMPLETE", f"本项执行异常，未重试（{kind}）")
+
+
+def _page_result(node):
+    item = f"memory/node{node}"
+    try:
+        return _row(item, *_one_page(node))
+    except (PermissionError, FileNotFoundError) as exc:
+        if exc.filename == "/proc/self/numa_maps":
+            if isinstance(exc, PermissionError):
+                return _row(item, "SKIP", "权限不足，无法读取 NUMA 页归属", "permission")
+            return _row(item, "SKIP", "当前系统不支持查询 NUMA 页归属", "unsupported")
+        return _error(item, exc)
+    except Exception as exc:
+        return _error(item, exc)
+
+
 def _cores_and_memory(deadline, modules):
     cpu_test = "05_cpu" in modules
     memory_test = "06_memory" in modules
@@ -74,69 +96,82 @@ def _cores_and_memory(deadline, modules):
             raise
         return _affinity_skip(modules, "当前系统不支持查询 CPU 亲和性", "unsupported")
     changed = False
+    gap = ""
     try:
         for cpu in sorted(original)[:144]:
             if time.monotonic() >= deadline:
+                gap = "达到主机项目时限"
                 break
-            if memory_test and not cpu_test and nodes == {0, 1}:
+            if not cpu_test and nodes == {0, 1}:
                 break
             root = Path(f"/sys/devices/system/cpu/cpu{cpu}")
-            item = f"cpu/core{cpu}" if cpu_test else "memory/coverage"
-            try:
-                targets = []
-                if memory_test:
-                    targets = [int(p.name[4:]) for p in root.glob("node[0-9]*")]
-                    if len(targets) != 1 or targets[0] not in (0, 1):
-                        return results + [_row("memory/coverage", "INCOMPLETE", "NUMA 归属不明")]
-                    if not cpu_test and targets[0] in nodes:
-                        continue
-                if cpu_test:
-                    group = (root / "topology/thread_siblings_list").read_text().strip()
-                    if not group or group in siblings:
-                        return results + [_row(item, "INCOMPLETE", "物理核身份不明或重复")]
-                    siblings.add(group)
+            item = f"cpu/core{cpu}"
+            group, node = None, None
+            if cpu_test:
                 try:
-                    bind(0, {cpu})
-                except PermissionError:
-                    return results + _affinity_skip(modules, "权限不足，无法设置当前进程的 CPU 亲和性", "permission")
-                except OSError as exc:
-                    if exc.errno not in (errno.ENOSYS, errno.EOPNOTSUPP):
-                        raise
-                    return results + _affinity_skip(modules, "当前系统不支持设置 CPU 亲和性", "unsupported")
+                    identity = (root / "topology/thread_siblings_list").read_text().strip()
+                    if not identity or identity in siblings:
+                        results.append(_row(item, "INCOMPLETE", "物理核身份不明或重复"))
+                    else:
+                        group = identity
+                        siblings.add(group)
+                except Exception as exc:
+                    results.append(_error(item, exc))
+            if memory_test and nodes != {0, 1}:
+                try:
+                    targets = [int(p.name[4:]) for p in root.glob("node[0-9]*")]
+                    if len(targets) == 1 and targets[0] in (0, 1):
+                        if targets[0] not in nodes:
+                            node = targets[0]
+                    else:
+                        gap = "NUMA 归属不明"
+                except Exception as exc:
+                    gap = f"无法读取 NUMA 归属（{type(exc).__name__}）"
+            if group is None and node is None:
+                continue
+            try:
+                bind(0, {cpu})
                 changed = True
                 if current() != cpu:
-                    return results + [_row(item, "INCOMPLETE", "无法确认绑核")]
-                if cpu_test:
-                    x = cpu + 17
-                    if (x + 1) * (x - 1) != x * x - 1:
-                        return results + [_row(item, "FAIL", "整数校验错误")]
+                    gap = "无法确认绑核"
+                    if group is not None:
+                        results.append(_row(item, "INCOMPLETE", gap))
+                    continue
+            except Exception as exc:
+                error = _error(item, exc)
+                if error.get("skip_reason"):
+                    pending = ["05_cpu"] if nodes == {0, 1} else modules
+                    results.extend(_affinity_skip(pending, "无法设置 CPU 亲和性。" + error["detail"],
+                                                   error["skip_reason"]))
+                    break
+                gap = "无法绑核。" + error["detail"]
+                if group is not None:
+                    results.append(_row(item, "INCOMPLETE", gap))
+                continue
+            if group is not None:
+                x = cpu + 17
+                if (x + 1) * (x - 1) != x * x - 1:
+                    results.append(_row(item, "FAIL", "整数校验错误"))
+                else:
                     results.append(_row(item, "PASS", "整数恒等式成立"))
-                if targets and targets[0] not in nodes:
-                    node = targets[0]
-                    item = f"memory/node{node}"
-                    try:
-                        state, detail = _one_page(node)
-                    except (PermissionError, FileNotFoundError) as exc:
-                        if exc.filename != "/proc/self/numa_maps":
-                            raise
-                        denied = isinstance(exc, PermissionError)
-                        results.append(_row(item, "SKIP", "权限不足，无法读取 NUMA 页归属" if denied else
-                                            "当前系统不支持查询 NUMA 页归属", "permission" if denied else "unsupported"))
-                        nodes.add(node)
-                        continue
-                    results.append(_row(item, state, detail))
-                    if state != "PASS":
-                        return results
-                    nodes.add(node)
-            except (OSError, ValueError, BufferError) as exc:
-                return results + [_row(item, "INCOMPLETE", f"无法核实本地结果 {type(exc).__name__}")]
+            if node is not None:
+                # A failed page check also consumes this node's single attempt.
+                nodes.add(node)
+                results.append(_page_result(node))
     finally:
         if changed:
-            bind(0, original)
-    if cpu_test and len(siblings) != 144:
-        results.append(_row("cpu/coverage", "INCOMPLETE", f"可见物理核 {len(siblings)}/144"))
-    if memory_test and nodes != {0, 1}:
-        results.append(_row("memory/coverage", "INCOMPLETE", f"关联 NUMA 节点 {len(nodes)}/2"))
+            try:
+                bind(0, original)
+            except Exception as exc:
+                item = "cpu/affinity" if cpu_test else "memory/affinity"
+                note = f"当前进程的 CPU 亲和性未能恢复（{type(exc).__name__}），跳过本托盘剩余项目"
+                results.append(dict(_row(item, "INCOMPLETE", note), stop_tray=True))
+    if not any(r["item"].endswith("/coverage") for r in results):
+        suffix = "，" + gap if gap else ""
+        if cpu_test and len(siblings) != 144:
+            results.append(_row("cpu/coverage", "INCOMPLETE", f"可见物理核 {len(siblings)}/144" + suffix))
+        if memory_test and nodes != {0, 1}:
+            results.append(_row("memory/coverage", "INCOMPLETE", f"关联 NUMA 节点 {len(nodes)}/2" + suffix))
     return results
 
 
@@ -203,7 +238,10 @@ def _network_command(argv, deadline):
         raise _MissingTool(f"未安装 {argv[0]}，不支持单次 ICMP 检查", "missing_tool") from exc
     except PermissionError as exc:
         raise _MissingTool(f"权限不足，无法执行 {argv[0]}", "permission") from exc
-    # ping 可执行但没有创建套接字的权限。路由错误、无应答等仍须停止。
+    # 只有命令本身不可用才影响其他端口。路由错误和无应答分别保留。
+    if result.returncode and re.search(
+            rb"(?:invalid|unknown|unrecognized|unsupported) option|option .* is unknown", result.stderr, re.I):
+        raise _MissingTool(f"当前 {argv[0]} 版本不支持所需参数", "unsupported")
     if argv[0] == "ping" and result.returncode == 2 and any(
             token in result.stderr for token in (b"socket: Operation not permitted", b"socket: Permission denied")):
         raise _MissingTool("权限不足，ping 无法创建套接字", "permission")
@@ -213,11 +251,18 @@ def _network_command(argv, deadline):
     return result
 
 
+class _IPQueryError(Exception):
+    pass
+
+
 def _ip_json(args, deadline):
     result = _network_command(["ip", "-j", *args], deadline)
     if result.returncode:
-        raise ValueError("ip")
-    return json.loads(result.stdout)
+        raise _IPQueryError(f"ip {args[0]} 查询失败，退出码 {result.returncode}")
+    try:
+        return json.loads(result.stdout)
+    except ValueError as exc:
+        raise _IPQueryError(f"ip {args[0]} 未返回有效的 JSON") from exc
 
 
 def _ping(interface, peer, deadline):
@@ -239,7 +284,70 @@ def _ping(interface, peer, deadline):
                              "-W", "1", "-w", "1", str(dst)], deadline)
     if proc.returncode == 0:
         return "PASS", "单次 ICMP 应答，仅证明 IP 可达"
-    return ("FAIL", "单次 ICMP 无应答") if proc.returncode == 1 else ("ERROR", "ping 执行异常")
+    return ("FAIL", "单次 ICMP 无应答") if proc.returncode == 1 else ("ERROR", f"ping 执行异常，退出码 {proc.returncode}")
+
+
+def _check(item, deadline, func, *args):
+    if time.monotonic() >= deadline:
+        return _row(item, "SKIP", "达到主机项目时限，未执行")
+    try:
+        return _row(item, *func(*args, deadline))
+    except _MissingTool:
+        raise
+    except _IPQueryError as exc:
+        return _row(item, "INCOMPLETE", str(exc))
+    except subprocess.TimeoutExpired:
+        return _row(item, "INCOMPLETE", "超出本项或主机时限，未重试")
+    except Exception as exc:
+        return _error(item, exc)
+
+
+def _storage(facts, deadline):
+    records = facts.get("disks") or []
+    disks = [str(d.get("device") or "").removeprefix("/dev/") for d in records]
+    if (len(disks) != 3 or len(set(disks)) != 3 or
+            not all(re.fullmatch(r"nvme[0-9]+n[0-9]+", name) for name in disks)):
+        yield _row("nvme/coverage", "INCOMPLETE", "未确认 3 块不同的 NVMe 盘，未执行读盘")
+        return
+    for name, record in sorted(zip(disks, records)):
+        item = "nvme/" + name
+        yield _planned_skip(item, record) or _check(item, deadline, _read_disk, name)
+
+
+def _network(facts, peers, deadline):
+    records = facts.get("ports") or []
+    ports = [p.get("interface") for p in records if p.get("interface")]
+    physical = [p.get("rdma_port") or p.get("interface") for p in records]
+    if (len(records) != 6 or len(set(physical)) != 6 or len(set(ports)) != len(ports)
+            or not set(peers).issubset(ports)
+            or any(not p.get("interface") and (not p.get("rdma_port") or
+                   not (p.get("standby") or p.get("link_layer", "").lower() == "infiniband"
+                        or p.get("skip_reason"))) for p in records)
+            or not all(n != "lo" and re.fullmatch(r"[a-zA-Z0-9_][a-zA-Z0-9_.-]{0,14}", n) for n in ports)):
+        yield _row("icmp/coverage", "INCOMPLETE", "未确认 6 个物理端口或对端映射异常，未发包")
+        return
+    missing_tool = None
+    for record in sorted(records, key=lambda p: p.get("interface") or p["rdma_port"]):
+        name = record.get("interface")
+        item = "icmp/" + (name or record["rdma_port"])
+        skipped = _planned_skip(item, record)
+        if skipped:
+            yield skipped
+        elif not name or record.get("standby"):
+            note = "现场指定备用口，不发包" if record.get("standby") else "原生 InfiniBand 无 IP 接口，不发包"
+            yield _row(item, "SKIP", note, "unsupported")
+        elif name not in peers:
+            yield _row(item, "SKIP", "未配置或未确认本次可用的对端")
+        elif not isinstance(peers[name], dict) or peers[name].get("role") != record.get("role"):
+            yield _row(item, "FAIL", "网口的 CX-8 或 BF3 角色与配置不符，未发包")
+        elif missing_tool:
+            yield _row(item, "SKIP", *missing_tool)
+        else:
+            try:
+                yield _check(item, deadline, _ping, name, peers[name])
+            except _MissingTool as exc:
+                missing_tool = (str(exc), exc.reason)
+                yield _row(item, "SKIP", *missing_tool)
 
 
 def run(facts, peers, modules):
@@ -250,73 +358,22 @@ def run(facts, peers, modules):
     deadline = time.monotonic() + 18
     if "05_cpu" in modules or "06_memory" in modules:
         try:
-            results = _cores_and_memory(deadline, modules)
-        except (OSError, AttributeError) as exc:
-            key = "cpu/coverage" if "05_cpu" in modules else "memory/coverage"
-            return [_row(key, "INCOMPLETE", type(exc).__name__)]
-        if not results or not all(map(_can_continue, results)):
-            return results
+            results.extend(_cores_and_memory(deadline, modules))
+        except Exception as exc:
+            for module, item in (("05_cpu", "cpu/coverage"), ("06_memory", "memory/coverage")):
+                if module in modules:
+                    results.append(_error(item, exc))
 
-    missing_tool = None
-
-    def check(item, func, *args):
-        nonlocal missing_tool
+    stop = next((r["detail"] for r in results if r.get("stop_tray")), "")
+    for module, item, operation, args in (("07_storage", "nvme/coverage", _storage, (facts,)),
+                                          ("08_network", "icmp/coverage", _network, (facts, peers or {}))):
+        if module not in modules:
+            continue
+        if stop:
+            results.append(_row(item, "SKIP", stop))
+            continue
         try:
-            row = _row(item, *func(*args, deadline))
-        except _MissingTool as exc:
-            missing_tool = (str(exc), exc.reason)
-            row = _row(item, "SKIP", *missing_tool)
-        except subprocess.TimeoutExpired:
-            row = _row(item, "INCOMPLETE", "超出本项或托盘时限，未重试")
-        except (KeyError, TypeError, ValueError, OSError) as exc:
-            row = _row(item, "INCOMPLETE", f"无法核实设备或配置 {type(exc).__name__}")
-        results.append(row)
-        return _can_continue(row)
-
-    if "07_storage" in modules:
-        records = facts.get("disks") or []
-        disks = [str(d.get("device") or "").removeprefix("/dev/") for d in records]
-        if (len(disks) != 3 or len(set(disks)) != 3 or
-                not all(re.fullmatch(r"nvme[0-9]+n[0-9]+", name) for name in disks)):
-            return results + [_row("nvme/coverage", "INCOMPLETE", "未确认 3 块不同的 NVMe 盘")]
-        for name, record in sorted(zip(disks, records)):
-            skipped = _planned_skip("nvme/" + name, record)
-            if skipped:
-                results.append(skipped)
-                if skipped["status"] != "SKIP":
-                    return results
-            elif not check("nvme/" + name, _read_disk, name):
-                return results
-
-    if "08_network" in modules:
-        records = facts.get("ports") or []
-        ports = [p.get("interface") for p in records if p.get("interface")]
-        physical = [p.get("rdma_port") or p.get("interface") for p in records]
-        if (len(records) != 6 or len(set(physical)) != 6 or len(set(ports)) != len(ports)
-                or not set(peers or {}).issubset(ports)
-                or any(not p.get("interface") and (not p.get("rdma_port") or
-                       not (p.get("standby") or p.get("link_layer", "").lower() == "infiniband")) for p in records)
-                or not all(n != "lo" and re.fullmatch(r"[a-zA-Z0-9_][a-zA-Z0-9_.-]{0,14}", n) for n in ports)):
-            return results + [_row("icmp/coverage", "INCOMPLETE", "未确认 6 个物理端口或对端映射异常")]
-        for record in records:
-            name = record.get("interface")
-            if name in (peers or {}) and peers[name].get("role") != record.get("role"):
-                return results + [_row("icmp/coverage", "FAIL", "网口的 CX-8 或 BF3 角色与配置不符")]
-        for record in sorted(records, key=lambda p: p.get("interface") or p["rdma_port"]):
-            name = record.get("interface")
-            if not name or record.get("standby"):
-                note = "现场指定备用口，不发包" if record.get("standby") else "原生 InfiniBand 无 IP 接口，不发包"
-                results.append(_row("icmp/" + (name or record["rdma_port"]), "SKIP", note, "unsupported"))
-                continue
-            skipped = _planned_skip("icmp/" + name, record)
-            if skipped:
-                results.append(skipped)
-                if skipped["status"] != "SKIP":
-                    return results
-            elif not peers or name not in peers:
-                results.append(_row("icmp/" + name, "SKIP", "未配置或未确认本次可用的对端"))
-            elif missing_tool:
-                results.append(_row("icmp/" + name, "SKIP", *missing_tool))
-            elif not check("icmp/" + name, _ping, name, peers[name]):
-                return results
+            results.extend(operation(*args, deadline))
+        except Exception as exc:
+            results.append(_error(item, exc))
     return results
