@@ -178,20 +178,29 @@ def _utilities(emit, snapshot, baseline):
     emit("interlocks", status, note, _fields(snapshot, ("interlocks_ok", "operation_permitted")))
 
     value = snapshot.get("rack_w")
-    limits = _obj(baseline.get("ranges")).get("rack_w")
+    # The previous template used an empty list. Never discard malformed limits
+    # as though no comparison had been requested.
+    ranges = baseline.get("ranges", {})
+    limits = _obj(ranges).get("rack_w")
+    reading_only = ranges in ({}, {"rack_w": []})
     valid = (isinstance(limits, list) and len(limits) == 2 and
              all(_reading(v) for v in limits) and 0 <= limits[0] < limits[1])
     check = _Check()
+    title = "整柜输入功率 W"
     if not _reading(value):
         check.missing.append("现场读数")
     elif value < 0:
         check.bad.append("功率读数异常")
-    elif not valid:
-        check.missing.append("现场批准的功率上下限")
-    elif not limits[0] <= value <= limits[1]:
+    elif not reading_only and not valid:
+        check.missing.append("功率限值格式无效")
+    elif valid and not limits[0] <= value <= limits[1]:
         check.bad.append("超出现场批准范围")
-    check.finish(emit, "rack_w", "整柜输入功率 W", {"value": value if _reading(value) else None,
-                                                     "range": limits if valid else None})
+    elif value == 0:
+        check.missing.append("功率读数为零，请核实供电状态")
+    elif reading_only:
+        title += "，仅记录实测值，未比对限值"
+    check.finish(emit, "rack_w", title, {"value": value if _reading(value) else None,
+                                       "range": limits if valid else None})
 
 
 def collect(ctx, snapshot, baseline):
