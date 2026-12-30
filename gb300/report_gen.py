@@ -94,8 +94,8 @@ def _advice(row, kind):
     if not reason and row["section"] == "function" and row["device"].startswith("icmp/"):
         return "核对本端和对端的接口、地址与路由，补测时须同时选中两台托盘"
     return {
-        "missing_tool": "核对离线包和预装项，请管理员按批准版本补齐",
-        "permission": "请管理员核对命令和设备访问权限",
+        "missing_tool": "核对离线包和预装项，按批准版本补齐缺失软件",
+        "permission": "核对采集账号的命令执行权限和设备访问权限",
         "unsupported": "核对驱动、接口和设备支持情况，仍不支持时保留说明",
         "prerequisite": "先核对相关的清点或功能记录，前置条件满足后再安排",
     }.get(str(reason), "核对原始证据，条件满足后按托盘和模块补查")
