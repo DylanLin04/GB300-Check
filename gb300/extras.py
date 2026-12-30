@@ -407,7 +407,8 @@ def _software(ctx):
             dict(model=os_name, version=version, kernel=raw.strip(), page_size=page), ["host_kernel", "host_page", "sysfs"])
 
     packages = ["nvidia-*", "cuda-*", "libcuda*", "libnccl*", "doca-*", "mlnx-*", "ofed-*",
-                "rdma-core", "libibverbs*", "openmpi-*", "datacenter-gpu-manager*", "dcgmi",
+                "rdma-core", "ibverbs-providers", "libibverbs*", "librdmacm*", "python3-pyverbs", "libpython3.12t64",
+                "openmpi-*", "datacenter-gpu-manager*", "dcgmi",
                 "docker*", "ipmitool", "ethtool", "nvme-cli", "dmidecode", "pciutils", "iproute2", "python3"]
     rc, raw = ctx.cmd("host_packages", ["dpkg-query", "-W", "--showformat=${Package}\\t${Version}\\t${db:Status-Status}\\n", *packages])
     versions = {}
