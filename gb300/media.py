@@ -135,6 +135,9 @@ def download(root):
         checksum.write_bytes(_manifest(items))
         checksum.replace(sums)
     print("ARM64 软件包校验通过", verify_tree(root), flush=True)
+    print("包内含主机工具、NCCL 运行库及依赖。未安装软件，无需容器镜像。")
+    print("断网前，请按手册核对 18 台的系统、驱动、IMEX、网络和 SSH 权限。")
+    print("另备本柜 hosts.txt、site.json，并确认现场能导出最新的 rack_devices.json。")
 
 
 def _archive(path):
