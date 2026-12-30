@@ -1,0 +1,323 @@
+"""NVIDIA GB300 NVL72 rack controller. Capture once and share evidence between modules."""
+import argparse
+from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime
+import getpass
+import json
+import os
+from pathlib import Path
+import re
+import sys
+
+from . import deploy, media, power, preflight, rack as management, redfish, session, specs
+from .worker import Context, stamp
+
+MODULES = tuple(specs.MODULE_META)
+REPO_ROOT = specs.REPO_ROOT
+
+
+def normalize_ids(text):
+    aliases = {}
+    for key in MODULES:
+        number, short = key.split("_", 1)
+        for alias in (key, number, str(int(number)), short, short.split("_")[0]):
+            aliases[alias] = key
+    result = []
+    for word in text.lower().split(","):
+        key = aliases.get(word.strip())
+        if not key or key in result:
+            raise argparse.ArgumentTypeError("模块无效或重复，请用 --list 查看")
+        result.append(key)
+    return result
+
+
+def parse(argv):
+    p = argparse.ArgumentParser(prog="bash run_gb300.sh", allow_abbrev=False,
+                                description="GB300 NVL72 整柜配置检查与单次功能验证")
+    mode = p.add_mutually_exclusive_group(required=True)
+    mode.add_argument("--prepare", action="store_true", help="校验程序文件并制作离线包")
+    mode.add_argument("--check-bundle", type=Path, nargs="?", const=REPO_ROOT.parent, metavar="DIR",
+                      help="验证离线包和 SHA256")
+    mode.add_argument("--deploy", "--check", action="store_true", help="核对清单和软件环境")
+    mode.add_argument("--check-local", action="store_true", help="仅检查当前工作站程序文件")
+    mode.add_argument("--start", action="store_true", help="新建会话，默认仅读管理快照")
+    mode.add_argument("--run", type=normalize_ids, metavar="00,01,02", help="指定检查模块")
+    mode.add_argument("module", nargs="?", type=normalize_ids, help="单个编号或模块名")
+    mode.add_argument("--management", action="store_true", help="仅读已有快照或带外管理信息")
+    mode.add_argument("--local", action="store_true", help="单托盘只读清点")
+    mode.add_argument("--rack", action="store_true", help="从 T01 清点 18 台主机")
+    mode.add_argument("--report", nargs="?", const="latest", metavar="SESSION", help="校验证据并重新出报告")
+    mode.add_argument("--pack", "--finish", nargs="?", const="latest", metavar="SESSION",
+                      help="按编号或会话目录汇总并打包，默认取最新会话")
+    mode.add_argument("--list", "-l", action="store_true", help="查看模块编号和结果目录")
+    p.add_argument("--check-only", action="store_true", help="仅预检，不安装软件")
+    p.add_argument("--snapshot", type=Path, help="机柜管理快照，默认 configs/rack_devices.json")
+    p.add_argument("--redfish", type=Path, metavar="URL_FILE", help="18 个 BMC HTTPS 地址")
+    p.add_argument("--ca-file", help="Redfish 私有 CA 文件")
+    p.add_argument("--site", type=Path, help="现场配置，默认 configs/site.json")
+    p.add_argument("--hosts", type=Path, help="T01 至 T18 地址，默认 configs/hosts.txt")
+    p.add_argument("--output", type=Path, default=Path(os.environ.get("REPORT_DIR", "reports")), help="报告根目录")
+    p.add_argument("--powered-safe", action="store_true", help="仅用于已获准安全运行的主机，允许只读清点")
+    p.add_argument("--functional", action="store_true", help="显式选用单次功能验证，仅整柜")
+    p.add_argument("--attended", action="store_true", help="确认厂商运行条件满足、联锁有效、现场持续监护")
+    a = p.parse_args(argv)
+    a.modules = list(a.run or a.module or MODULES)
+    if a.check_only and not a.deploy:
+        p.error("--check-only 仅可与 --deploy 一起使用")
+    if a.report or a.pack or a.prepare or a.check_bundle or a.list or a.check_local:
+        if any((a.hosts, a.site, a.redfish, a.ca_file, a.snapshot, a.powered_safe, a.functional, a.attended)):
+            p.error("此命令不接受设备参数")
+        return a
+    if a.deploy and (a.redfish or a.ca_file or a.functional or a.attended):
+        p.error("预检不执行功能验证或带外查询")
+    if a.start or a.run or a.module:
+        a.rack, a.management = a.powered_safe, not a.powered_safe
+    if not a.deploy and (a.local or a.rack) != a.powered_safe:
+        p.error("主机只读检查需显式 --powered-safe，管理快照不需要此参数")
+    if a.local and a.hosts:
+        p.error("本地模式不使用主机清单")
+    if (a.redfish and not a.management) or (a.ca_file and not a.redfish):
+        p.error("Redfish 只可用于管理面")
+    for name, env, filename in (("site", "ACCEPT_CONFIG", "site.json"),
+                                ("hosts", "HOSTS_FILE", "hosts.txt"),
+                                ("snapshot", "RACK_DEVICES", "rack_devices.json")):
+        if name == "hosts" and a.local:
+            continue
+        default = Path(os.environ.get(env, REPO_ROOT / "configs" / filename))
+        if getattr(a, name) is None and default.is_file():
+            setattr(a, name, default)
+    if a.management and not (a.snapshot or a.redfish):
+        p.error("请先准备 configs/rack_devices.json，或提供 --snapshot 或 --redfish")
+    if a.functional != a.attended or (a.functional and not (
+            a.rack and a.site and a.snapshot and power.ACTIVE_MODULES.intersection(a.modules))):
+        p.error("单次功能验证需要整柜主机、现场配置、近期快照、功能模块及 --functional --attended")
+    return a
+
+
+def _safe_json(path):
+    if not path:
+        return {}
+    def fields(pairs):
+        out = {}
+        for k, v in pairs:
+            if k in out or re.search(r"pass(word|wd)?$|secret|token|authorization|credential|api.?key|private.?key|user(name)?$", k, re.I):
+                raise ValueError("输入包含重复键或疑似认证字段，请删除敏感信息")
+            out[k] = v
+        return out
+    def invalid(_):
+        raise ValueError("JSON 数值必须有限")
+    data = json.loads(path.read_text(encoding="utf-8-sig"),object_pairs_hook=fields,parse_constant=invalid)
+    if not isinstance(data,dict):
+        raise ValueError("需要 JSON 对象")
+    json.dumps(data, allow_nan=False)
+    return data
+
+
+def site_file(path):
+    site = _safe_json(path)
+    types = dict(rack_id=str, power_modules=list, firmware=dict, manual_evidence=dict,
+                 ranges=dict, network=list, expected=list)
+    if any(k not in types or not isinstance(v,types[k]) for k,v in site.items()):
+        raise ValueError("请使用新站点模板，配置键或类型无效")
+    if any(not isinstance(x,str) for x in site.get("power_modules",[]) + list(site.get("firmware",{}).values())):
+        raise ValueError("电源序列号和固件版本须为字符串")
+    for rule in site.get("expected",[]):
+        if not isinstance(rule,dict) or rule.get("tray","*") not in (*preflight.TRAYS,"*") or not all(
+              isinstance(rule.get(k),str) and rule[k] for k in ("section","device","field")) or (
+              type(rule.get("value")) not in (int,float,str) or rule["value"]==""):
+            raise ValueError("expected 需要有效托盘、检查类别、设备、字段和预期值")
+    preflight.pairs(site.get("network"),0)
+    return site
+
+
+def hosts_file(path):
+    return deploy.hosts_from(path.read_text(encoding="utf-8-sig"))
+
+
+def _bmc(path, hosts, ca):
+    urls = [s.strip() for s in path.read_text(encoding="utf-8-sig").splitlines() if s.strip()]
+    if len(urls)!=18 or len({redfish._origin(u) for u in urls})!=18:
+        raise ValueError("需要 18 个互不相同的 BMC HTTPS 根地址")
+    if any(redfish._origin(url)[0].endswith((".example.org", ".invalid")) for url in urls):
+        raise ValueError("请先替换 BMC 示例地址")
+    if not sys.stdin.isatty():
+        raise ValueError("请从交互终端输入 Redfish 只读凭据")
+    user = input("Redfish 只读用户名 > ")
+    password = getpass.getpass("Redfish 口令（不回显）> ")
+    def one(i):
+        ctx = Context(preflight.TRAYS[i], hosts[i] if hosts else "", hosts)
+        redfish.collect(ctx,urls[i],user,password,ca or "")
+        return ctx.finish()
+    with ThreadPoolExecutor(max_workers=3) as pool:
+        yield from pool.map(one,range(18))
+
+
+def _save_tray(folder, data):
+    raw = data["raw"]
+    raw["_session"] = {k:data[k] for k in ("started","finished","host","tray")}
+    session.save(folder/"raw"/(data["tray"]+".json"),raw)
+
+
+def _active(trays, rack, snapshot, site, folder, args):
+    stop = "" if args.functional else "本次仅采集配置和只读状态"
+    for i, tray in enumerate(trays):
+        if not stop:
+            stop = preflight.active_reason(rack, snapshot, trays)
+        if stop:
+            tray["rows"].append(dict(tray=tray["tray"], section="function", device="主动检查",
+                                     summary=stop, status="SKIP", details={}, evidence=[]))
+            continue
+        print(tray["tray"], "单次功能验证", flush=True)
+        plan = preflight.plan(tray, site, i)
+        plan["modules"] = args.modules
+        response = deploy.fetch(i, rack.hosts, active=plan)
+        tray["rows"].extend(response["rows"])
+        response["raw"]["_session"] = {k: response[k] for k in ("started", "finished", "host", "tray")}
+        tray["raw"]["functional"] = response["raw"]
+        for row in response["rows"]:
+            row["evidence"] = ["functional/" + key for key in row["evidence"]]
+        _save_tray(folder, tray)
+        if any(r["status"] in ("UNKNOWN", "FAIL") or r["device"] == "stop" for r in response["rows"]):
+            stop = tray["tray"] + " 功能未完整完成，停止后续主动验证"
+
+
+def blocked(snapshot, rack):
+    return (snapshot.get("interlocks_ok") is not True
+            or snapshot.get("operation_permitted") is not True
+            or snapshot.get("example", False) is not False
+            or any(r["status"] == "FAIL" and r["device"] in ("power", "psu", "rack_w", "bmc")
+                   for r in rack.rows))
+
+
+def collect(args):
+    site = site_file(args.site)
+    snapshot = _safe_json(args.snapshot)
+    scope = "management" if args.management else "local" if args.local else "rack"
+    hosts = ["localhost"] if args.local else (hosts_file(args.hosts or Path("configs/hosts.txt"))
+                                               if args.rack or args.hosts else [])
+    if args.rack and not sys.platform.startswith("linux"):
+        raise ValueError("整柜检查请从已就绪的 Linux T01 执行")
+    now = datetime.now()
+    when = now.strftime("%Y%m%d_%H%M%S")
+    folder = (args.output / ("session_" + when)).resolve()
+    if folder.exists():
+        folder = folder.with_name(folder.name + now.strftime("_%f"))
+    folder.mkdir(parents=True, exist_ok=False, mode=0o700)
+    (folder / "raw").mkdir(mode=0o700)
+    print("本次测试编号", folder.name[8:], "会话目录", folder, flush=True)
+    rack = Context("RACK", "", hosts)
+    rack.raw.update(management=snapshot, baseline=site, specs=specs.load_specs())
+    management.collect(rack, snapshot, site)
+    trays = []
+    if not args.management and args.snapshot and blocked(snapshot, rack):
+        note = "未确认运行许可、联锁状态或供电与设备健康，未访问计算托盘"
+        print(note, flush=True)
+        rack.add("function", "主动检查", "SKIP", note)
+    elif args.management:
+        if args.redfish:
+            for data in _bmc(args.redfish, hosts, args.ca_file):
+                preflight.compare(data["rows"], {"expected": site.get("expected", [])}, data["tray"])
+                _save_tray(folder, data)
+                trays.append(data)
+        rack.add("function", "主动检查", "SKIP", "管理模式不登录计算托盘，不执行主机功能")
+    else:
+        with ThreadPoolExecutor(max_workers=3) as pool:
+            for data in pool.map(lambda i: deploy.fetch(i, hosts, args.local), range(len(hosts))):
+                print(data["tray"], "只读记录", len(data["rows"]), flush=True)
+                preflight.compare(data["rows"], site, data["tray"])
+                _save_tray(folder, data)
+                trays.append(data)
+        if args.rack:
+            preflight.coverage(rack, trays)
+            own = rack.read("/proc/sys/kernel/random/boot_id").strip()
+            first = preflight.index_rows(trays[0]["rows"]).get(("host", "boot_id"), {})
+            ok = bool(own) and own == first.get("details", {}).get("boot")
+            rack.add("rack", "T01", "PASS" if ok else "FAIL", "主控与首行相符" if ok else "无法确认主控为 T01")
+        _active(trays, rack, snapshot, site, folder, args)
+    _save_tray(folder, rack.finish())
+    doc = dict(version=1, scope=scope, hosts=hosts, started=rack.started, finished=stamp(),
+               active=args.functional, modules=args.modules,
+               rack_id=site.get("rack_id") or snapshot.get("rack_id") or "",
+               rows=rack.rows + [r for data in trays for r in data["rows"]])
+    status = session.finalize(folder, doc)
+    print("整柜自动总评", status, folder / f"GB300_NVL72_验收总结报告_{folder.name[8:]}.md")
+    return {"PASS": 0, "WARN": 1, "INCOMPLETE": 1, "FAIL": 2}[status]
+
+
+def find_session(target, output):
+    if target == "latest":
+        candidates = [p for p in output.glob("session_*") if not p.is_symlink()
+                      and (p / "run_data.json").is_file() and (p / "SHA256SUMS").is_file()]
+        if not candidates:
+            raise ValueError("没有已完成的会话，请检查 REPORT_DIR")
+        return max(candidates, key=lambda p: p.name)
+    if re.fullmatch(r"[0-9]+(?:_[0-9]+)+", target):
+        return output / ("session_" + target)
+    return Path(target)
+
+
+def check(args):
+    if sys.version_info < (3, 9):
+        raise ValueError("请使用 Python 3.9 或更高版本")
+    missing = [name for name in media.FILES if not (REPO_ROOT / name).is_file()]
+    if missing:
+        raise ValueError("程序缺少文件 " + "、".join(missing))
+    print("程序文件齐全，Python", sys.version.split()[0])
+    if args.check_local:
+        return 0
+    hosts = hosts_file(args.hosts) if args.hosts else []
+    site, snapshot = site_file(args.site), _safe_json(args.snapshot)
+    print("托盘清单", len(hosts), "站点配置", "已读取" if args.site else "未提供",
+          "管理快照", "已读取" if args.snapshot else "未提供")
+    if not args.powered_safe:
+        print("仅核对本地文件，未连接托盘。")
+        return 0 if hosts and args.site else 1
+    if len(hosts) != 18:
+        raise ValueError("请先准备 18 台托盘地址")
+    ctx = Context("RACK", "", hosts)
+    management.collect(ctx, snapshot, site)
+    if args.snapshot and blocked(snapshot, ctx):
+        raise ValueError("现场状态未确认，未连接主机")
+    return deploy.check_tools(hosts)
+
+
+def main(argv=None):
+    os.umask(0o077)
+    args = parse(argv)
+    try:
+        if args.list:
+            for module in MODULES:
+                key, name = module.split("_", 1)
+                print(key, f"{key}_run_{name}.sh", specs.module_title(module), specs.module_dir_prefix(module))
+            return 0
+        if args.prepare:
+            path = media.prepare(REPO_ROOT)
+            print("离线包已就绪", path, str(path) + ".sha256", sep="\n")
+            return 0
+        if args.check_bundle:
+            print("离线包校验通过", media.verify(args.check_bundle))
+            return 0
+        if args.deploy or args.check_local:
+            return check(args)
+        if args.report or args.pack:
+            folder = find_session(args.report or args.pack, args.output)
+            print("会话目录", folder)
+            print("整柜自动总评", session.replay(folder, bool(args.pack)))
+            return 0
+        if args.functional:
+            import fcntl
+            # A second invocation from this installation must never overlap the first.
+            with Path(__file__).open("rb") as guard:
+                fcntl.flock(guard, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                return collect(args)
+        return collect(args)
+    except KeyboardInterrupt:
+        print("已中断，请复核现场状态，保留现有原始证据。", file=sys.stderr)
+        return 130
+    except (OSError, ValueError, TypeError, KeyError, EOFError) as e:
+        print(f"输入或证据错误 {type(e).__name__} {e}", file=sys.stderr)
+        return 3
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
