@@ -10,7 +10,7 @@ import re
 import shlex
 import sys
 
-from . import disks, snapshot as exports
+from . import disks, pairs, snapshot as exports
 from . import deploy, media, power, preflight, rack as management, redfish, report_gen, session, specs
 from .worker import Context, stamp
 
@@ -54,11 +54,11 @@ def parse(argv):
 用普通账号登录第一台计算托盘 T01。只需在 configs/hosts.txt 按顺序填 T01 到 T18 的管理地址。
   bash run_gb300.sh --prepare           联网电脑下载 ARM64 软件，制作离线包
   bash run_gb300.sh --deploy            T01 预检 18 台主机，不安装软件
-  bash run_gb300.sh --start             清点整柜，逐台执行单次功能验证，生成报告
+  bash run_gb300.sh --start             整柜清点、逐台功能验证、跨托盘传输及报告
   bash run_gb300.sh --finish 测试编号   校验并打包结果
 
 入口命令前不加 sudo。个别只读查询权限不足时按项尝试 sudo -n。
-缺工具或某项不可用时记录原因，继续独立检查。补测可用 --run 01,02 --trays T03。
+缺项会记录原因，继续独立检查。跨托盘补测需同时选择两端，如 --run 02,08 --trays T03,T04。
 也可在管理机执行 bash run_gb300.sh --via-t01 T01的SSH别名 操作。""",
         epilog="""在交互终端执行 bash run_gb300.sh 可打开菜单。
 运行 bash run_gb300.sh --unit-test 可用模拟数据自检，无需连接设备。""")
@@ -72,7 +72,7 @@ def parse(argv):
     mode.add_argument("--deploy", "--check", action="store_true",
                       help="核对 18 台主机的运行环境和工具")
     mode.add_argument("--check-local", action="store_true", help="核对本机 Python、程序和已解压的离线软件")
-    mode.add_argument("--start", action="store_true", help="整柜清点和逐台单次功能验证")
+    mode.add_argument("--start", action="store_true", help="整柜清点、逐台功能验证和跨托盘单次传输")
     mode.add_argument("--run", type=normalize_ids, metavar="00,03", help="整柜清点后按编号补测，多个编号用英文逗号分隔")
     mode.add_argument("module", nargs="?", type=normalize_ids, metavar="ID", help="按编号选择模块，例如 bash run_gb300.sh 02")
     mode.add_argument("--management", action="store_true", help=argparse.SUPPRESS)
@@ -314,6 +314,7 @@ def _skip(tray, note, modules=None, *, status="SKIP", reason=None):
 
 def _active(trays, rack, snapshot, site, folder, args, offline=()):
     stop = ""
+    eligible = set()
     duplicates = preflight.duplicate_ips(trays) if args.automatic else set()
     if duplicates:
         rack.add("network", "重复 IPv4", "WARN", "多个托盘网口报告相同的 IPv4，涉及的地址不发包",
@@ -351,6 +352,9 @@ def _active(trays, rack, snapshot, site, folder, args, offline=()):
             if module in limits:
                 _skip(tray, limits[module], [module], reason="prerequisite")
                 print(tray["tray"], "跳过", specs.module_title(module), limits[module], flush=True)
+        # A local NCCL or ping prerequisite (e.g. missing IPoIB) is not a
+        # prerequisite for CUDA Fabric or native IB. Each endpoint is checked again.
+        eligible.add(tray["tray"])
         if not power.ACTIVE_MODULES.intersection(selected):
             continue
         if "08_network" not in selected or (peer and (
@@ -378,6 +382,7 @@ def _active(trays, rack, snapshot, site, folder, args, offline=()):
         # operation in flight. Never dispatch another tray in that case.
         fatal = next((r for r in response["rows"] if r["device"] in ("stop", "transport")), None)
         if fatal:
+            eligible.discard(tray["tray"])
             if args.automatic and fatal["device"] == "stop" and fatal["details"].get("tray_only"):
                 print(tray["tray"], "跳过本台剩余项目", fatal["summary"], flush=True)
                 continue
@@ -385,6 +390,10 @@ def _active(trays, rack, snapshot, site, folder, args, offline=()):
             print(stop, flush=True)
             done = {specs.row_module(r) for r in response["rows"]}
             _skip(tray, "执行情况无法确认。" + stop, [m for m in selected if m not in done], status="UNKNOWN")
+
+    if args.automatic and args.functional and set(args.modules).intersection(pairs.MODES):
+        pairs.run(trays, args.modules, args.trays, eligible, duplicates, stop,
+                  lambda t: _save_tray(folder, t), preflight.index_rows(rack.rows))
 
 
 def blocked(snapshot, rack, *, automatic=False):
@@ -537,6 +546,9 @@ def collect(args):
                active=args.functional, modules=args.modules, selected_trays=args.trays,
                rack_id=site.get("rack_id") or snapshot.get("rack_id") or "",
                rows=rack.rows + [r for data in trays for r in data["rows"]])
+    if args.automatic and args.functional and set(args.modules).intersection(pairs.MODES):
+        doc["pair_checks"] = True
+        print(report_gen.pair_progress(doc), flush=True)
     status = session.finalize(folder, doc)
     show_result(folder, status)
     if args.export_bmc:
