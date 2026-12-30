@@ -7,7 +7,7 @@ from pathlib import Path
 
 from . import specs
 from .inventory_doc import (LEVELS, SCOPES, SECTIONS, TRAYS, _asset_tables, _csv_cell, _md, _model,
-                            _models, _source, _status, _table, build_inventory_dossier)
+                            _models, _session_label, _source, _status, _table, build_inventory_dossier)
 
 CORES = {f"cpu/core{i}" for i in range(144)}
 MEMORY = {"memory/node0", "memory/node1"}
@@ -59,6 +59,14 @@ def _reason(row):
     label = _skip_label(row)
     if label and label not in note:
         return f"{label}（{note}）" if note else label
+    if row["section"] == "function" and row["device"] in GPUS and _status(row) == "FAIL":
+        observed = (row.get("details") or {}).get("observed")
+        if isinstance(observed, dict) and isinstance(observed.get("first_mismatch"), dict):
+            first = observed["first_mismatch"]
+            if all(k in first for k in ("row", "col", "expected", "observed")):
+                actual = first["observed"] if first["observed"] is not None else "非有限值"
+                return (f"{note or '矩阵结果不符'}。首个差异下标（从 0 开始）"
+                        f"[{first['row']}, {first['col']}]，预期 {first['expected']}，实测 {actual}")
     return note or "原始记录未注明原因，请核对证据文件"
 
 
@@ -77,24 +85,27 @@ def _scope_only(doc, row):
 
 def _advice(row, kind):
     if kind == "范围说明":
-        return "本次未安排，后续按获准范围另行检查"
+        return "本次未安排，需要时按托盘和模块补测"
     if kind == "选装":
-        return "按现场需要核对，不影响总评"
+        return "按需核对，不影响总评"
     if _status(row) == "FAIL":
-        return "先核对异常、原始记录和交付清单，处理后再复核"
+        return "先核对异常部件和原始记录，处理后再复核"
     if _status(row) == "WARN":
         return "核对设备告警、日志及维修记录"
-    if row["device"].startswith("manual/"):
-        return "核对现场凭证原件，补齐编号"
+    if row["section"] == "management" and _status(row) == "SKIP":
+        source = {"nvlink": "NVLink 交换托盘", "oob": "带外交换机", "psu": "整流模块",
+                  "rack_w": "整柜电表", "bf3": "DPU 内部状态"}.get(row["device"])
+        if source:
+            return f"托盘侧无法确认{source}，需从对应设备的管理接口单独核实"
     if row["device"] == "transport":
-        return "核对连接、授权和远端进程状态，确认已结束后再安排"
+        return "核对 SSH 连接和远端进程状态，确认已结束后再补测"
     if row["device"] in ("stop", "主动检查") or row["device"].startswith("interlocks"):
-        return "现场重新核实安全条件和许可，未确认时保持停测"
+        return "查看停止原因和最后一条设备记录，核实状态后再补测"
     reason = (row.get("details") or {}).get("skip_reason")
     if not reason and row["section"] == "function" and row["device"].startswith("icmp/"):
         return "核对本端和对端的接口、地址与路由，补测时须同时选中两台托盘"
     return {
-        "missing_tool": "核对离线包和预装项，按批准版本补齐缺失软件",
+        "missing_tool": "核对离线包和预装项，补齐缺失软件后按模块补测",
         "permission": "核对采集账号的命令执行权限和设备访问权限",
         "unsupported": "核对驱动、接口和设备支持情况，仍不支持时保留说明",
         "prerequisite": "先核对相关的清点或功能记录，前置条件满足后再安排",
@@ -118,7 +129,7 @@ def _retest_rows(doc, addresses, coverage):
     # actual attempts and point to the source used for the coverage check.
     for tray, module, note in coverage:
         yield ("范围说明", tray, addresses.get(tray), module, "范围", "检查覆盖", "NOT_RUN", note,
-               "核对本次范围和整柜目标，按批准范围另行安排", "run_data.json", "", "run_data.json")
+               "核对本次范围和整柜目标，按缺项安排补测", "run_data.json", "", "run_data.json")
 
 
 def _write_retest(path, doc, addresses, coverage):
@@ -174,7 +185,10 @@ def retest_summary(folder):
 def _function_devices(rows):
     items = {r["device"]: _status(r) for r in rows if r["section"] == "function"}
     disks = {name for name in items if NVME.fullmatch(name)}
-    ports = {name for name in items if ICMP.fullmatch(name)}
+    # A physical IB port without an IP interface can be recorded as skipped,
+    # but must never count as a successful ping.
+    ports = {name for name in items if ICMP.fullmatch(name) or
+             (items[name] == "SKIP" and re.fullmatch(r"icmp/mlx5_[0-9]+:[1-9][0-9]*", name))}
     return items, disks, ports
 
 
@@ -270,6 +284,25 @@ def _functional_summary(rows):
             count(disks, 3), count(ports, 6))
 
 
+def _gpu_totals(doc, grouped):
+    """Count distinct requested positions and describe only verified matrix sizes."""
+    selected = doc.get("modules", specs.MODULE_META)
+    targets = doc.get("selected_trays") or TRAYS
+    results = {(tray, row["device"]): row for tray in TRAYS if tray in targets for row in grouped.get(tray, ())
+               if row["section"] == "function" and row["device"] in GPUS | {"NCCL"}}
+    parts = []
+    if "01_gpu" in selected:
+        cards = [r for (_, dev), r in results.items() if dev in GPUS and _status(r) == "PASS"]
+        parts.append(f"矩阵校验通过 {len(cards)}/72 张卡")
+        verified = {"shape": [64, 64], "checked": 4096, "mismatches": 0}
+        if cards and all((r.get("details") or {}).get("observed") == verified for r in cards):
+            parts[-1] += "（每卡一次 64×64 FP32 乘法，逐项核对 4096 个结果）"
+    if "02_comm_nvlink" in selected:
+        passed = sum(dev == "NCCL" and _status(r) == "PASS" for (_, dev), r in results.items())
+        parts.append(f"托盘内四卡 NCCL 求和通过 {passed}/18 台")
+    return "，".join(parts)
+
+
 def _redfish_summary(rows):
     devices = [r for r in rows if r["section"] == "redfish" and _model(r.get("details") or {})]
     power = {str(r["details"]["power_state"]) for r in devices
@@ -296,10 +329,10 @@ def _issues(lines, rows):
         lines.extend(["本次记录中没有异常或跳过项。请再核对上方总评和第 2 节的模块完成情况。", ""])
         return
     guidance = {
-        "FAIL": "先核对托盘号、部件标识和原始记录，再对照交付清单确认故障或配置差异。",
+        "FAIL": "按托盘号和部件标识查原始记录，确认报错内容或配置差异。",
         "WARN": "逐项核对告警。对于累计错误，请结合设备日志和维修记录确认发生时间。",
         "UNKNOWN": "未取得足以判定的记录。按“发现”一栏核对缺少的字段、采集权限或设备状态。",
-        "SKIP": "本次未执行。先核对跳过原因，保留未获准或条件不满足的项目。标有“选装”的项不影响总评。",
+        "SKIP": "本次未执行。按托盘和部件查原因，需要补测时看补测清单中的“建议处理”。标有“选装”的项不影响总评。",
     }
     lines += ["同一部件在多台托盘上出现相同情况时，合并为一行。RACK 代表整柜，Txx 换成对应的托盘号。", ""]
     for level in LEVELS[:-1]:
@@ -384,7 +417,7 @@ def write_report(path, doc):
         "FAIL": "有检查项未通过。先看第 1 节的 FAIL，按位置和部件查原始记录。",
         "WARN": "有告警需要复核。请逐项核对第 1 节的 WARN 并记录处理结果。",
         "INCOMPLETE": "本次检查不足以判断整柜是否通过。先核对下方缺项，再看第 1 节的原因。",
-        "PASS": "本次自动检查通过。交付前还需按编号核对人工凭证原件。",
+        "PASS": "本次自动检查通过。实测型号、序列号和版本见配置清册。",
     }
     names = output_names(path)
     if any((path / name).is_symlink() for name in names):
@@ -397,12 +430,16 @@ def write_report(path, doc):
     executed = sum(m[2] != "NOT_RUN" for m in modules)
     lines = [f"# NVIDIA GB300 NVL72 {SCOPES.get(scope, '未知')}自动总结报告", "",
              f"整柜自动总评　**{verdict}**　{reason[verdict]}", "",
-             f"- **测试编号**　{_md(tag)}　｜　**机柜编号**　{_md(doc.get('rack_id'))}",
+             _session_label(tag, doc.get("rack_id")),
              f"- **开始时间**　{_md(doc.get('started'))}　｜　**会话目录**　{_md(path.name)}",
              f"- **模块记录**　{executed}/{len(modules)} 个模块有必测项记录，逐项结果见第 2 节。",
              f"- **型号、序列号和版本**　[{names[2]}]({names[2]})",
              f"- **补测清单**　[{names[5]}]({names[5]})　{_retest_counts(checklist)}",
              "", "本报告只说明本次取得的配置、状态和已验证的功能。不能据此判断性能或持续运行能力。", ""]
+    if scope == "rack" and doc.get("active") is True:
+        totals = _gpu_totals(doc, grouped)
+        if totals:
+            lines += [f"**整柜功能通过数**　{totals}。分母为整柜目标，跳过和未选中的位置不计入通过数。", ""]
     if doc.get("selected_trays"):
         lines += ["**本次单次功能范围**　" + "、".join(_md(t) for t in doc["selected_trays"])
                   + "。整柜数量仍按 18 台核对。", ""]
@@ -411,8 +448,8 @@ def write_report(path, doc):
                   "“未通过”和“告警”须单独复核。“范围说明”列出本次未覆盖的部分，选装项不影响总评。"
                   "同一缺项可能同时有原始记录和覆盖说明。", ""]
         if scope == "rack" and doc.get("active") is True:
-            lines += ["补测单次功能时，先重新确认许可和安全条件。按“模块”开头的两位编号和“托盘”选择范围。"
-                      "网口检查还要选择配对托盘。脚本不会自动补测。", ""]
+            lines += ["补测时按“模块”开头的两位编号和“托盘”选择范围。"
+                      "网口通断检查需同时选择相邻的配对托盘。脚本不会自动补测。", ""]
     skipped = skip_summary(rows)
     if skipped:
         lines += ["**已分类的跳过原因**　" + skipped, ""]
@@ -440,7 +477,7 @@ def write_report(path, doc):
                ((t, *_redfish_summary(grouped.get(t, []))) for t in TRAYS))
     if scope != "management":
         lines += ["### 每托盘识别情况", "",
-                  "核数按在线编号去重，GPU 按 UUID、盘按序列号、网口按接口名去重。NVLink 统计有速率证据的就绪端点。"
+                  "核数按在线编号去重，GPU 按 UUID、盘按序列号、网口按 RDMA 端口去重。NVLink 统计有速率证据的就绪端点。"
                   "破折号表示未能确认。带外清点未取得的主机内数据留空。", ""]
         trays = TRAYS if scope in ("rack", "management") else sorted(t for t in grouped if t != "RACK")
         _table(lines, ("托盘", "主机", "在线核 /144", "内存 GiB", "GPU /4", "NVLink /72", "盘 /3", "网口 /6"),
@@ -453,7 +490,7 @@ def write_report(path, doc):
                    ((t, *_functional_summary(grouped.get(t, []))) for t in trays))
     if scope == "management" and not any(r["section"] == "redfish" for r in rows):
         lines += ["本次依据机柜管理快照核对配置。请在第 4 节核对设备和告警，"
-                  "缺少型号或序列号时，对照现场导出文件和交付清单复核。", ""]
+                  "缺少型号或序列号时，从对应设备的管理接口核实。", ""]
     models = list(_models(rows))
     if models:
         lines += ["### 型号与版本", "", "相同型号和版本合并展示。逐设备序列号、PCI 地址、软件包版本见清单。", ""]
@@ -466,11 +503,11 @@ def write_report(path, doc):
     _asset_tables(lines, rows)
     lines += ["## 如何查回原始记录", "",
               f"1. 打开本次测试的 [{names[4]}]({names[4]})。按“托盘、部件、状态”筛选，记下“证据文件”和“证据键”。",
-              "2. 在会话目录打开证据文件。机柜快照和站点配置分别在 `raw/RACK.json` 的 `management` 和 `baseline` 下。"
-              "如已采集托盘数据，按托盘号打开 `raw/Txx.json` 查对应的证据键。",
+              "2. 按“证据文件”打开整柜记录 `raw/RACK.json` 或托盘记录 `raw/Txx.json`。"
+              "例如 T03 的 `functional/once_GPU1` 表示在 `raw/T03.json` 中先找 `functional`，再找 `once_GPU1`。",
               "3. 没有证据键时，按托盘和部件查会话目录的 [run_data.json](run_data.json)。"
               "CSV 中的 `$ref` 指向这个文件里的完整字段，`rows/0` 表示第 1 条记录。",
-              "", "**交付前**　核对机柜编号和测试编号，保留缺项及复核意见。报告和原始记录含主机地址与资产信息，请按现场权限保管。", ""]
+              "", "**交付前**　核对测试编号和托盘地址，保留缺项及复核意见。报告和原始记录含主机地址与资产信息，请妥善保管。", ""]
     build_inventory_dossier(path, doc, names[2:5], addresses)
     (path / names[0]).write_text("\n".join(lines), encoding="utf-8")
     (path / names[1]).write_text(_to_text(lines), encoding="utf-8")
