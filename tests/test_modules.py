@@ -183,6 +183,18 @@ class SelectedModules(unittest.TestCase):
 
 
 class ChildResponse(unittest.TestCase):
+    def test_matrix_summary_must_cover_all_elements(self):
+        ids = ["GPU-0"]
+        good = dict(shape=[64, 64], checked=4096, mismatches=0)
+        for observed, status in ((good, "PASS"), (dict(good, checked=4095), "FAIL"),
+                                 (dict(good, mismatches=1), "FAIL"), (dict(good, shape=[32, 32]), "FAIL")):
+            body = dict(mode="matrix", uuids=ids, expected=good, observed=observed, status="PASS")
+            with patch.object(power.subprocess, "run", return_value=Mock(
+                    returncode=0, stdout=json.dumps(body).encode(), stderr=b"")) as run:
+                ctx = Context("T01", "tray01", ["tray01"])
+                self.assertEqual(power.tiny_once(ctx, "", "matrix", ids, "gpu0")[0], status)
+                run.assert_called_once()
+
     def test_completed_failure_and_unconfirmed_process_are_distinct(self):
         ids = ["GPU-0"]
         child = dict(mode="matrix", uuids=ids, status="FAIL", message="计算错误")
