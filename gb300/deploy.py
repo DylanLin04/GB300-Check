@@ -21,7 +21,7 @@ SSH = ["ssh", "-T", "-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=yes",
 
 
 def hosts_from(text):
-    # GB300-Test acceptance.hosts_from, keeping the physical T01..T18 order.
+    # Keep the physical order of trays T01 through T18.
     hosts = [s.strip() for s in text.splitlines() if s.strip() and not s.lstrip().startswith("#")]
     if len(hosts) != 18 or len(set(h.lower() for h in hosts)) != 18:
         raise ValueError("需要 T01 至 T18 共 18 个不同地址")
