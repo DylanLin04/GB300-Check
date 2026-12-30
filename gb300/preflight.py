@@ -11,6 +11,12 @@ def index_rows(rows):
     return {(r["section"], r["device"]): r for r in rows}
 
 
+def _unavailable(row):
+    return (row.get("status") == "SKIP" and
+            row["details"].get("skip_reason") in ("missing_tool", "permission", "unsupported") and
+            bool(row["details"].get("skip_note")))
+
+
 def pairs(network, idx):
     # The same T01/T02 ... T17/T18 pairs as GB300-Test. No discovery traffic.
     if not network:
@@ -143,9 +149,15 @@ def active_reason(ctx, snapshot, trays):
     for tray in trays:
         by = index_rows(tray["rows"])
         required = [("cpu","Grace"),("cpu","CPU0"),("cpu","CPU1"),("memory","RAM"),("cpu","online"),("cpu","temperature"),("bmc","SDR"),
-                    ("host","boot_id"),("gpu","GPU清单"),("fabric","IMEX"),("fabric","拓扑"),
+                    ("host","boot_id"),("gpu","GPU清单"),("fabric","拓扑"),
                     ("disk","inventory"),("network","inventory"),("memory","NUMA0"),("memory","NUMA1")]
         required += [(section,"GPU"+str(i)) for section in ("gpu","nvlink","fabric") for i in range(4)]
+        # A missing IMEX query disables this tray's collective. A bad domain
+        # or an ambiguous response still stops the entire active phase.
+        imex = by.get(("fabric", "IMEX"), {})
+        info = imex.get("details", {})
+        if not _unavailable(imex) or info.get("domains") or info.get("node_count") or info.get("down"):
+            required.append(("fabric", "IMEX"))
         if any(r["status"]=="FAIL" for r in tray["rows"]) or any(by.get(key,{}).get("status")!="PASS" for key in required):
             return tray["tray"] + " 身份、设备状态或温度证据不足"
         cpu = by["cpu","temperature"]["details"].get("temperature_c")
@@ -156,14 +168,22 @@ def active_reason(ctx, snapshot, trays):
 
 def plan(tray, site, idx):
     by = index_rows(tray["rows"])
-    disks = [dict(device=r["details"]["namespace"]) for r in tray["rows"] if r["section"]=="disk"
-             and r["status"]=="PASS" and r["details"].get("namespace")]
-    ports = [r["details"] for r in tray["rows"] if r["section"]=="network"
-             and r["status"] in ("PASS","WARN") and r["details"].get("interface")]
+    disks, ports = [], []
+    for row in tray["rows"]:
+        data = row["details"]
+        skip = _unavailable(row)
+        if row["section"] == "disk" and data.get("namespace") and (row["status"] == "PASS" or skip):
+            disk = dict(device=data["namespace"])
+            if skip:
+                disk.update(skip_reason=data["skip_reason"], skip_note=data["skip_note"])
+            disks.append(disk)
+        if (row["section"] == "network" and data.get("interface") and data.get("role") in ("cx8", "bf3")
+                and (row["status"] in ("PASS", "WARN") or skip)):
+            ports.append(data)
     peers = pairs(site.get("network"), idx)
-    for p in ports:
-        if peers.get(p["interface"],{}).get("role") != p["role"]:
-            peers.pop(p["interface"],None)
+    imex = by.get(("fabric", "IMEX"), {})
     return dict(boot=by["host","boot_id"]["details"]["boot"], authorized=True,
+                skip_nccl="无法确认 IMEX，跳过本托盘 NCCL。"+imex["summary"] if _unavailable(imex) else "",
+                nccl_reason=imex["details"]["skip_reason"] if _unavailable(imex) else "",
                 uuids=[by["gpu",f"GPU{i}"]["details"]["uuid"] for i in range(4)],
                 facts=dict(disks=disks,ports=ports), peers=peers)
