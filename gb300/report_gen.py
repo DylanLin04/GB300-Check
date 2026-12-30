@@ -44,6 +44,15 @@ def _skip_label(row):
             return SKIP_REASONS.get(reason)
 
 
+def permission_summary(rows):
+    pending = [r for r in rows if r.get("status") != "PASS" and
+               (r.get("details") or {}).get("skip_reason") == "permission"]
+    if not pending:
+        return ""
+    targets = "、".join(sorted({r["tray"] for r in pending}))
+    return f"权限待处理 {len(pending)} 条（{targets}）。请查看补测清单中的部件和原因，核对授权后重新检查。"
+
+
 def skip_summary(rows):
     """Count explicit causes only. Older sessions and safety skips keep their original notes."""
     counts = Counter()
@@ -75,6 +84,8 @@ def _reason(row):
             where = f"对端 {peer} {device}".rstrip()
             note = f"{where}，{note or '未注明原因，请核对证据文件'}"
     label = _skip_label(row)
+    if (row.get("details") or {}).get("skip_reason") == "permission":
+        label = "权限不足"
     if label and label not in note:
         return f"{label}（{note}）" if note else label
     if row["section"] == "function" and row["device"] in GPUS and _status(row) == "FAIL":
@@ -144,7 +155,7 @@ def _advice(row, kind):
         return "核对本端和对端的接口、地址与路由，补测时须同时选中两台托盘"
     return {
         "missing_tool": "核对离线包和预装项，补齐缺失软件后按模块补测",
-        "permission": "核对采集账号的命令执行权限和设备访问权限",
+        "permission": "在 T01 执行 bash run_gb300.sh --deploy，按托盘核对 sudo 授权及设备访问权限",
         "unsupported": "核对驱动、接口和设备支持情况，仍不支持时保留说明",
         "prerequisite": "先核对相关的清点或功能记录，前置条件满足后再安排",
     }.get(str(reason), "核对原始证据，条件满足后按托盘和模块补查")
@@ -577,6 +588,9 @@ def write_report(path, doc):
         if scope == "rack" and doc.get("active") is True:
             lines += ["补测时按“模块”开头的两位编号和“托盘”选择范围。"
                       "跨托盘检查需同时选择相邻的配对托盘。脚本不会自动补测。", ""]
+    pending = permission_summary(rows)
+    if pending:
+        lines += ["**" + _md(pending) + "**", ""]
     skipped = skip_summary(rows)
     if skipped:
         lines += ["**已分类的跳过原因**　" + skipped, ""]
