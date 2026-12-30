@@ -48,6 +48,15 @@ class Schedule(unittest.TestCase):
         self.assertEqual(len(rows), 20)
         self.assertTrue(all(row["status"] == "SKIP" and "范围" in row["summary"] for row in rows))
 
+    def test_access_denied_is_not_a_silent_pair_skip(self):
+        group = [self.rack.inventory(i) for i in (0, 1)]
+        ends = [dict(device="GPU0")] * 2
+        pairs._record(group, {"T01", "T02"}, pairs.GPU, 0, ends,
+                      dict(status="SKIP", note="IMEX 权限不足", skip_reason="permission"))
+        for tray in group:
+            self.assertEqual(tray["rows"][-1]["status"], "UNKNOWN")
+            self.assertEqual(tray["rows"][-1]["details"]["skip_reason"], "permission")
+
     def test_one_failed_matrix_only_excludes_that_pair(self):
         r = self.rack
         r.use_hosts_only("--start", "--trays", "T01,T02")
@@ -151,7 +160,7 @@ class Framing(unittest.TestCase):
         for file in ("gpu_fabric_once", "rdma_once"):
             (base/"tools"/(file+".py")).write_text(FAKE)
         (root/"power.py").write_text("def _guard_reason(*a): return ''")
-        (root/"worker.py").write_text("def Context(*a): pass")
+        (root/"worker.py").write_text("from types import SimpleNamespace\ndef Context(*a, **k): return SimpleNamespace(allow_sudo=False)")
         boot = base/"id"
         boot.write_text("current")
         original = (deploy.ROOT/"pair_worker.py").read_text()
@@ -166,6 +175,20 @@ class Framing(unittest.TestCase):
                      token="fake-token", uuid=str(i), peer_uuid=str(1-i), uuids=[],
                      rdma_port="mlx5_0:1", peer_port="mlx5_0:1", pci="0000:01:00.0", link_layer="InfiniBand")
                 for i in (0, 1)]
+
+    def test_secret_frame_is_separate_from_plan_handshake_and_output(self):
+        for name in ("cuda_fabric", "rdma_rc"):
+            plans = self.plans(name)
+            if name == "rdma_rc":
+                for item in plans:
+                    item["link_layer"] = "Ethernet"
+            secret = b"test-token-with-spaces '"
+            source, frame = wire._payload(plans[0], secret).split(b"\n", 1)
+            self.assertNotIn(secret, source)
+            self.assertEqual(frame, secret + b"\n")
+            result = wire.transfer(["one", "two"], plans, credentials={"one": secret})
+            self.assertEqual(result["status"], "PASS")
+            self.assertNotIn(secret, json.dumps([plans, result]).encode())
 
     def test_relay_and_redaction(self):
         for name in ("cuda_fabric", "rdma_rc"):
