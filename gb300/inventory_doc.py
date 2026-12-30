@@ -127,7 +127,8 @@ def _models(rows):
         fw = _firmware(d) or d.get("version")
         if sec == "software" and dev == "packages":
             for name, version in (d.get("packages") or {}).items():
-                if re.match(r"^(libnccl2|nvidia-(driver|imex)|cuda-toolkit-|doca-host|mlnx-ofed|rdma-core)", name):
+                if re.match(r"^(libnccl2|nvidia-(driver|imex)|cuda-toolkit-|doca-host|mlnx-ofed|rdma-core|"
+                            r"ibverbs-providers|libibverbs|librdmacm|python3-pyverbs|libpython3\.12t64)", name):
                     variants["软件包", name, str(version)].add(tray)
         if sec == "gpu" and (model or d.get("vbios") or d.get("driver")):
             fw = f"VBIOS {d.get('vbios') or '—'} / 驱动 {d.get('driver') or '—'}"
