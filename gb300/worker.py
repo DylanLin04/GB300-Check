@@ -1,15 +1,34 @@
 """Read-only evidence capture on one tray. No shell, installation or privilege escalation."""
 import datetime as dt
-import json
+import errno
 import os
 import re
 import subprocess
 import time
-from pathlib import Path
 
 
 def stamp():
     return dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds")
+
+
+def _unavailable(tool, rc, error, output, exc):
+    """Only classify explicit refusals. Timeouts and ambiguous failures stay unknown."""
+    if rc <= 0 or rc in (124, 125):
+        return None
+    if isinstance(exc, FileNotFoundError):
+        return "missing_tool", f"缺少 {tool}，当前环境不支持此项检查"
+    message = error.strip() or output.strip()
+    if re.search(r"\b(?:input/output error|I/O error|timed? out|timeout|hardware error|device lost)\b", message, re.I):
+        return None
+    if isinstance(exc, PermissionError) or re.search(
+            r"\b(permission denied|operation not permitted|insufficient permissions?|access denied|"
+            r"must be root|requires root privileges)\b", message, re.I):
+        return "permission", f"权限不足，无法执行 {tool} 或读取对应设备"
+    if (exc and exc.errno in (errno.ENOSYS, errno.EOPNOTSUPP)) or re.search(
+            r"\b(?:not supported|unsupported (?:operation|command|option)|function not implemented|"
+            r"unrecogni[sz]ed option|unknown option)\b", message, re.I):
+        return "unsupported", f"当前设备或工具不支持此项 {tool} 查询"
+    return None
 
 
 class Context:
@@ -23,6 +42,13 @@ class Context:
         keys = [evidence] if isinstance(evidence, str) else list(evidence or [])
         if status not in ("PASS", "FAIL", "SKIP", "UNKNOWN", "WARN"):
             status = "UNKNOWN"
+        if section != "function" and status in ("UNKNOWN", "SKIP"):
+            failed = [self.raw[k] for k in keys if isinstance(self.raw.get(k), dict) and self.raw[k].get("rc")]
+            if failed and all(entry.get("skip_reason") for entry in failed):
+                notes = "，".join(dict.fromkeys(entry["skip_note"] for entry in failed))
+                status = "SKIP"
+                details = dict(details or {}, skip_reason=failed[0]["skip_reason"], skip_note=notes)
+                summary = f"{notes}。{summary}"
         self.rows.append(dict(tray=self.tray, section=section, device=device, status=status,
                               summary=summary, details=details or {}, evidence=keys))
 
@@ -45,6 +71,7 @@ class Context:
         start = time.monotonic()
         remaining = min(seconds, 6, self.deadline - start)
         out = err = ""
+        error = None
         try:
             if remaining <= 0:
                 raise subprocess.TimeoutExpired(argv, 0)
@@ -55,7 +82,8 @@ class Context:
         except subprocess.TimeoutExpired as exc:
             rc, out, err = 124, exc.output or b"", b"timeout"
         except OSError as exc:
-            rc, err = 127, str(exc)
+            error = exc
+            rc, err = 127 if isinstance(exc, FileNotFoundError) else 126, str(exc)
         decode = lambda s: s.decode("utf-8", errors="replace") if isinstance(s, bytes) else s
         out, err = decode(out), decode(err)
         # Keep fault codes but do not collect unrelated kernel logs, PIDs or process names.
@@ -69,6 +97,9 @@ class Context:
             out, err, rc = out[:2_000_000], err[:65536] + " [truncated]", 125
         self.raw[key] = {"at": stamp(), "args": argv, "rc": rc, "stdout": out, "stderr": err,
                          "seconds": round(time.monotonic()-start, 3)}
+        reason = _unavailable(argv[0], rc, err, out, error)
+        if reason:
+            self.raw[key].update(skip_reason=reason[0], skip_note=reason[1])
         return rc, out
 
     def finish(self):
@@ -93,4 +124,9 @@ def inspect(ctx, modules):
     ctx.raw["boot_ids"] = {"before": boot, "after": after}
     if after != boot:
         ctx.add("host", "reboot", "FAIL", "清点期间启动标识变化")
+    denied = [path for path, entry in ctx.raw.get("sysfs", {}).items()
+              if entry.get("errno") in (errno.EACCES, errno.EPERM)]
+    if denied:
+        ctx.add("host", "sysfs", "SKIP", f"权限不足，{len(denied)} 个系统属性无法读取，路径见原始记录",
+                {"skip_reason": "permission", "paths": denied}, "sysfs")
     return ctx.finish()
