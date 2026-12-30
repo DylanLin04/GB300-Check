@@ -46,17 +46,15 @@ class ForwardTest(unittest.TestCase):
                 self.assertEqual(shlex.split(remote), ["exec", "env", "-u", "SSH_USER", "-u", "GB300_SUDO",
                                                        "bash", "/opt/gb300-check/run_gb300.sh", *args])
 
-    def test_privilege_applies_only_to_the_tray_commands(self):
-        for env in (dict(SSH_USER="root"), dict(GB300_SUDO="1")):
-            proc = self.invoke("--deploy", "--powered-safe", **env)
-            self.assertEqual(proc.returncode, 23, proc.stderr)
-            *options, target, remote = proc.stdout.splitlines()
-            self.assertEqual(target, "rack-t01")
-            self.assertNotIn("-l", options)
-            self.assertIn("=".join(next(iter(env.items()))), shlex.split(remote))
-        for env in (dict(SSH_USER="root", GB300_SUDO="1"), dict(SSH_USER="operator"),
-                    dict(SSH_USER="root -o Flag"), dict(GB300_SUDO="1 extra")):
-            self.reject("--deploy", "--powered-safe", **env)
+    def test_jump_host_does_not_override_login_or_elevate_collector(self):
+        expected = self.invoke("--deploy", "--powered-safe")
+        self.assertEqual(expected.returncode, 23)
+        for env in (dict(SSH_USER="root"), dict(GB300_SUDO="1"),
+                    dict(SSH_USER="root -o Flag", GB300_SUDO="1 extra")):
+            with self.subTest(env=env):
+                proc = self.invoke("--deploy", "--powered-safe", **env)
+                self.assertEqual(proc.returncode, 23, proc.stderr)
+                self.assertEqual(proc.stdout, expected.stdout)
 
     def reject(self, *args, **env):
         proc = self.invoke(*args, **env)
