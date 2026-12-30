@@ -57,7 +57,7 @@ def parse(argv):
   bash run_gb300.sh --start             整柜清点、逐台功能验证、跨托盘传输及报告
   bash run_gb300.sh --finish 测试编号   校验并打包结果
 
-入口命令前不加 sudo。个别只读查询权限不足时按项尝试 sudo -n。
+入口命令前不加 sudo。按提示核对托盘地址，需要时输入 sudo 密码。
 缺项会记录原因，继续独立检查。跨托盘补测需同时选择两端，如 --run 02,08 --trays T03,T04。
 也可在管理机执行 bash run_gb300.sh --via-t01 T01的SSH别名 操作。""",
         epilog="""在交互终端执行 bash run_gb300.sh 可打开菜单。
@@ -70,7 +70,7 @@ def parse(argv):
                       help="核对离线包和 SHA256，默认在程序目录的上一级查找")
     mode.add_argument("--build-snapshot", type=Path, metavar="DIR", help=argparse.SUPPRESS)
     mode.add_argument("--deploy", "--check", action="store_true",
-                      help="核对 18 台主机的运行环境和工具")
+                      help="核对 18 台主机的运行环境、工具和权限")
     mode.add_argument("--check-local", action="store_true", help="核对本机 Python、程序和已解压的离线软件")
     mode.add_argument("--start", action="store_true", help="整柜清点、逐台功能验证和跨托盘单次传输")
     mode.add_argument("--run", type=normalize_ids, metavar="00,03", help="整柜清点后按编号补测，多个编号用英文逗号分隔")
@@ -319,7 +319,7 @@ def _skip(tray, note, modules=None, *, status="SKIP", reason=None):
                                  summary=note, status=status, details={"skip_reason": reason} if reason else {}, evidence=[]))
 
 
-def _active(trays, rack, snapshot, site, folder, args, offline=()):
+def _active(trays, rack, snapshot, site, folder, args, offline=(), credentials=None):
     stop = ""
     if args.automatic and any(r["section"] == "management" and r["status"] == "FAIL"
                               and r["device"] in ("psu", "power", "W") for r in rack.rows):
@@ -378,7 +378,7 @@ def _active(trays, rack, snapshot, site, folder, args, offline=()):
         plan["modules"] = selected
         print(tray["tray"], "单次功能验证", flush=True)
         try:
-            response = deploy.fetch(i, rack.hosts, active=plan)
+            response = deploy.fetch(i, rack.hosts, active=plan, secret=(credentials or {}).get(rack.hosts[i], b""))
         except Exception as exc:
             ctx = Context(tray["tray"], rack.hosts[i], rack.hosts)
             ctx.add("function", "transport", "UNKNOWN", f"主动操作未收到确认（{type(exc).__name__}）")
@@ -404,7 +404,7 @@ def _active(trays, rack, snapshot, site, folder, args, offline=()):
 
     if args.automatic and args.functional and set(args.modules).intersection(pairs.MODES):
         pairs.run(trays, args.modules, args.trays, eligible, duplicates, stop,
-                  lambda t: _save_tray(folder, t), preflight.index_rows(rack.rows))
+                  lambda t: _save_tray(folder, t), preflight.index_rows(rack.rows), credentials=credentials)
 
 
 def blocked(snapshot, rack, *, automatic=False):
@@ -514,6 +514,10 @@ def collect(args):
             rack.raw["selection"] = {"trays": args.trays, "off": offline}
             print("本次功能范围", "、".join(args.trays), "，关机未访问 " + "、".join(offline) if offline else "", flush=True)
 
+        credentials, authorized = deploy.authorize(hosts, omit=offline, local=args.local)
+        if not authorized:
+            print("权限预检有缺项，继续逐项核实。受限命令会保留授权结果和原因。", flush=True)
+
         def inspect(i):
             slot = preflight.TRAYS[i]
             if slot in offline:
@@ -521,6 +525,8 @@ def collect(args):
                 ctx.add("host", "maintenance", "SKIP", "未选且 BMC 记录为 OFF，未通过 SSH 访问")
                 return ctx.finish()
             opts = {}
+            if hosts[i] in credentials:
+                opts["secret"] = credentials[hosts[i]]
             if site.get("port_rules"):
                 opts["port_rules"] = disks.port_rules(site["port_rules"], slot)
             if args.rack and (site.get("imex_hosts") or offline):
@@ -553,7 +559,8 @@ def collect(args):
                                             "UNKNOWN": "缺少启动标识，无法确认主控为 T01"}[state])
         if prepared:
             cabinet.collect(rack, prepared, args.modules, trays)
-        _active(trays, rack, snapshot, site, folder, args, offline)
+        _active(trays, rack, snapshot, site, folder, args, offline, credentials)
+        credentials.clear()
         if args.rack:
             rack_progress(trays, args.functional)
     _save_tray(folder, rack.finish())
@@ -566,6 +573,9 @@ def collect(args):
         print(report_gen.pair_progress(doc), flush=True)
     for item in report_gen.cabinet_summary(doc):
         print("独立设备", item["status"], item["summary"], flush=True)
+    access_note = report_gen.permission_summary(doc["rows"])
+    if access_note:
+        print(access_note, flush=True)
     status = session.finalize(folder, doc)
     show_result(folder, status)
     if args.export_bmc:
