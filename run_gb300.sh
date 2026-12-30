@@ -68,7 +68,7 @@ forward_to_t01() {
     *) forward_usage ;;
   esac
   echo '由 T01 执行，配置、报告和结果包均在 T01。跳板机登录账号由 SSH 别名指定。' >&2
-  if [[ -t 0 && -t 1 && "$command" =~ --(start|rack-status|run) ]]; then
+  if [[ -t 0 && -t 1 && "$command" =~ --(start|rack-status|run|deploy) ]]; then
     terminal=(-t)
   fi
   exec ssh "${terminal[@]}" -o BatchMode=yes -o StrictHostKeyChecking=yes -o UpdateHostKeys=no \
@@ -91,7 +91,7 @@ NVIDIA GB300 NVL72 整柜检查
 用普通账号登录 T01，由 T01 统一调度全部 18 台计算托盘。
 
   联网电脑    1. 下载 ARM64 软件，制作整柜离线包
-  现场 T01    2. 预检 18 台主机的环境和工具，不安装软件
+  现场 T01    2. 预检 18 台主机的环境、工具和权限，不安装软件
               3. 清点整柜，读取独立设备，逐台和跨托盘验证并生成报告
               4. 输入本次测试编号，校验并打包结果
 
