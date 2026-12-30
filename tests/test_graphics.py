@@ -110,6 +110,40 @@ class TestGraphics(unittest.TestCase):
         ctx.data["gpu_imex"] = ctx.data["gpu_imex"].replace("t022", "t02").replace("READY", "NOT READY")
         self.assertEqual(ctx.check("fabric", "IMEX"), "FAIL")
 
+    def test_ansi_in_header_and_rows_is_not_part_of_the_gpu_name(self):
+        for prefix in ("\t\x1b[4m", "\x1b[4m\t", "\x1b[0;4;32m"):
+            ctx = Snapshot()
+            matrix = ctx.data["gpu_topo"]
+            ctx.data["gpu_topo"] = prefix + matrix.replace("\n", "\x1b[0m\n\x1b[4m")
+            self.assertEqual(ctx.check("fabric", "拓扑"), "PASS")
+            ctx.data["gpu_topo"] = ctx.data["gpu_topo"].replace("NV18", "SYS", 1)
+            self.assertEqual(ctx.check("fabric", "拓扑"), "FAIL")
+            ctx.data["gpu_topo"] = ctx.data["gpu_topo"].replace("GPU1", "GPU5", 1)
+            self.assertEqual(ctx.check("fabric", "拓扑"), "UNKNOWN")
+
+    def test_imex_dedicated_addresses_require_distinct_nodes(self):
+        ctx = Snapshot()
+        ctx.imex_hosts = ["10.30.0.1", "10.30.0.2"]
+        good = ctx.data["gpu_imex"].replace("t01", "10.30.0.1").replace("t02", "10.30.0.2")
+        for output, state in ((good, "PASS"), (good.replace("#1", "#0"), "UNKNOWN"),
+                              (good.replace("10.30.0.2", "10.30.0.22"), "UNKNOWN"),
+                              (good.replace("READY", "DOWN"), "FAIL")):
+            ctx.data["gpu_imex"] = output
+            self.assertEqual(ctx.check("fabric", "IMEX"), state)
+        self.assertEqual(ctx.hosts, ["t01", "t02"])
+
+    def test_only_verified_offline_node_can_be_disconnected(self):
+        ctx = Snapshot()
+        ctx.imex_hosts = ["t01"]
+        ctx.imex_off = ["t02"]
+        good = ctx.data["gpu_imex"].replace("t02 - READY", "t02 - DISCONNECTED")
+        for text, state in ((good, "PASS"), (good.replace("t02", "t03"), "UNKNOWN"),
+                            (good.replace("DISCONNECTED", "READY"), "UNKNOWN"),
+                            (good.replace("READY", "DOWN"), "FAIL"),
+                            (good.replace("State: UP", "State: DOWN"), "FAIL")):
+            ctx.data["gpu_imex"] = text
+            self.assertEqual(ctx.check("fabric", "IMEX"), state)
+
     def test_imex_error_does_not_mask_bad_domain(self):
         ctx = Snapshot()
         ctx.rc["gpu_imex"] = 1
