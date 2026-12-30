@@ -194,7 +194,10 @@ def _ethernet_fec(ctx, dev, port, iface, logs):
         fec = re.search(r"(?im)^\s*" + pattern + r":\s*([0-9]+)\s*$", raw)
         if not rc and fec and _number(fec[1]) is not None:
             return _number(fec[1]), "observed"
-        if rc and getattr(ctx, "raw", {}).get(key, {}).get("skip_reason") not in ("permission", "unsupported"):
+        reason = getattr(ctx, "raw", {}).get(key, {}).get("skip_reason")
+        if rc and reason == "permission":
+            status = "permission"
+        elif rc and reason != "unsupported" and status != "permission":
             # Missing ethtool, timeouts and ambiguous I/O errors do not prove
             # a restricted host PF. Keep the error unless the fallback works.
             status = "error"
