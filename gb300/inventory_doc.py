@@ -12,7 +12,7 @@ SCOPES = {"rack": "整柜", "local": "本机", "management": "机柜管理面"}
 SECTIONS = {
     "host": "主机", "cpu": "处理器", "memory": "内存", "bmc": "带外管理",
     "pci": "PCIe", "software": "软件", "gpu": "GPU", "fabric": "Fabric",
-    "nvlink": "NVLink", "network": "外网", "disk": "NVMe", "rack": "整柜",
+    "nvlink": "NVLink", "network": "外部网络", "disk": "NVMe", "rack": "整柜",
     "function": "功能", "management": "管理设备", "redfish": "带外 Redfish", "ping": "连通性", "baseline": "基线",
 }
 TRAYS = tuple(f"T{i:02d}" for i in range(1, 19))
@@ -100,8 +100,11 @@ def _asset_tables(lines, rows):
     for asset in _assets(rows):
         grouped[asset[0]].append(asset[1:])
     if not grouped:
+        lines += ["## 逐设备清单", "", "本次未取得可列入清单的设备标识或版本。请在清册 CSV 中核对未采集的原因。", ""]
         return
-    lines += ["## 逐设备清单", "", "按位置展开查看设备标识。未取得序列号时优先显示 UUID。完整字段见 CSV 和原始记录。", ""]
+    lines += ["## 逐设备清单", "",
+              "展开 RACK 查看机柜设备，展开 T01～T18 查看对应托盘。序列号缺失时显示 UUID，型号缺失时显示部件号。"
+              "同一设备可能有多条记录，核对数量时请按设备标识去重。", ""]
     for tray, entries in sorted(grouped.items()):
         lines += [f"<details><summary>{_md(tray)} · {len(entries)} 条资产记录</summary>", ""]
         _table(lines, ("类别", "部件", "型号", "序列号或 UUID", "固件或版本", "状态"), entries)
@@ -210,29 +213,44 @@ def build_inventory_dossier(folder, doc, names, addresses):
     data = _dossier(folder.name.removeprefix("session_"), doc, addresses)
     rows = doc.get("rows") or []
     md = ["# NVIDIA GB300 NVL72 整柜软硬件型号、序列号与版本清册", "",
-          f"采集会话 {_md(folder.name)}　｜　机柜 {_md(data['rack_id'])}　｜　范围 {SCOPES.get(data['scope'], '未知')}",
-          "", f"按启动标识确认 {data['online_trays']}/18 台在线。按 UUID 识别 {data['total_gpus_detected']} 张 GPU，"
-          f"按序列号识别 {data['total_nics_detected']} 张网卡、{data['total_nvmes_detected']} 块 NVMe。",
-          "", "统计只包含主机可核实的身份。带外资产见逐设备清单，破折号表示未取到数据。", "",
-          "## 一、整柜软件、驱动与固件版本基线总表", ""]
+          f"- **测试编号**　{_md(data['session_id'])}　｜　**机柜编号**　{_md(data['rack_id'])}",
+          f"- **检查范围**　{SCOPES.get(data['scope'], '未知')}　｜　**会话目录**　{_md(folder.name)}", ""]
+    if data["scope"] == "management":
+        md += ["**本次只查管理面。** 请先看下方的型号与版本分布，再到文末的逐设备清单核对序列号。"
+               "本次未登录计算托盘。主机侧显示 0/18 或 0/72 时，不能据此判定设备离线或缺失。", ""]
+    else:
+        md += [f"**主机侧清点结果**　已取得 {data['online_trays']}/18 台托盘的启动标识。"
+               f"按 UUID 识别 {data['total_gpus_detected']} 张 GPU，按序列号识别 {data['total_nics_detected']} 张网卡、"
+               f"{data['total_nvmes_detected']} 块 NVMe。带外清点的设备单独列在文末。", ""]
+    md += ["“—”表示未取得该字段，不能按零处理。用表格软件打开配套 CSV 时，请把序列号列设为文本，保留开头的 0。", "",
+           "## 一、整柜软件、驱动与固件版本基线总表", "",
+           "先看“已知 / 目标”，再看“跨托盘一致性”。主机项按 18 台核对，GPU 项按 72 张核对。"
+           "发现多个版本时，按下表的位置逐台核实。即使版本一致，也要与本柜批准的版本清单核对。", ""]
     _table(md, ("软件或固件", "实测型号或版本", "已知 / 目标", "跨托盘一致性"),
            ((v["label"], "、".join(v["values"]), f"{v['observed']} / {v['expected']}",
              "一致" if v["consistent"] else "不一致" if len(v["values"]) > 1 else "证据不足")
             for v in data["version_consistency"].values()))
-    _table(md, ("类别", "型号", "版本或固件", "位置"), _models(rows))
+    md += ["### 型号与版本分布", ""]
+    models = list(_models(rows))
+    if models:
+        md += ["相同型号和版本合并为一行。T01–T18 表示每台托盘都有相应记录。"
+               "驱动支持的 CUDA 上限只说明驱动兼容范围，已采集的软件包版本请查配套清册的 JSON 或 CSV。", ""]
+        _table(md, ("类别", "型号或部件号", "版本或固件", "位置"), models)
+    else:
+        md += ["未取得可汇总的型号或版本。请先核对本次检查范围和管理快照中的设备信息。", ""]
     for title, source, columns, fields in (
         ("二、计算托盘主机、CPU 与内存硬件明细", "trays",
-         "托盘 主机 整机型号 主板型号 序列号 BIOS BMC CPU型号 插槽 核数 内存GiB 页大小B IMEX Persistenced",
+         "托盘 主机地址 整机型号 主板型号 主机序列号 BIOS BMC固件 CPU型号 插槽数 核数 可见内存（GiB） 页大小（B） IMEX Persistenced",
          "tray host product_name board_name product_serial bios_version bmc_firmware cpu_model cpu_sockets "
          "cpu_cores mem_gib page_size imex_service persistenced_service"),
         ("三、GPU 逐卡硬件型号、UUID、序列号与 NVLink 5 清册", "gpus",
-         "托盘 GPU 型号 UUID 序列号 驱动 VBIOS 显存MiB 功率上限W NVLink Fabric 注册域",
+         "托盘 GPU 型号 UUID 序列号 驱动 VBIOS 可见显存（MiB） 功率上限（W） 就绪端点数 Fabric 注册域",
          "tray device model uuid serial driver vbios memory_mib power_limit_w active_nvlinks fabric cluster_uuid"),
         ("四、外部网卡（ConnectX-8 / BlueField-3）硬件与固件清册", "nics",
-         "托盘 端口 接口 PCIe 型号 序列号 固件 PSID 链路 速率Gb/s",
+         "托盘 RDMA端口 接口名 PCIe地址 型号 序列号 固件 PSID 链路状态 速率（Gb/s）",
          "tray device interface pci model serial firmware board_id state rate_gbps"),
         ("五、本地 NVMe 存储型号、序列号与固件清册", "nvmes",
-         "托盘 控制器 命名空间 用途 型号 序列号 固件 容量TB 协商速率GT/s 通道",
+         "托盘 控制器 命名空间 用途 型号 序列号 固件 容量（TB） 协商速率（GT/s） 通道数",
          "tray device namespace role model serial firmware capacity_tb pcie_gts pcie_lanes"),
     ):
         md += ["## " + title, ""]
