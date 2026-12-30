@@ -6,6 +6,7 @@ import json
 from pathlib import Path
 import shlex
 import subprocess
+import sys
 import tarfile
 from tempfile import TemporaryDirectory
 import unittest
@@ -94,6 +95,8 @@ class RackDeployment(unittest.TestCase):
         files = {"/etc/os-release": 'ID=ubuntu\nVERSION_ID="24.04"\n',
                  "/proc/sys/kernel/random/boot_id": profile(1)["boot"]}
         replies = {("dpkg", "--print-architecture"): "arm64\n",
+                   (sys.executable, "-I", "-B", "-c",
+                    "from pyverbs import device, pd, cq, mr, qp, addr, wr, enums, pyverbs_error; print('ready')"): "ready\n",
                    ("/sbin/ldconfig", "-p"): " libcuda.so.1 (libc6,AArch64) => /lib/libcuda.so.1\n"}
         with patch("builtins.open", side_effect=lambda name, **kw: io.StringIO(files[name])), \
                 patch("os.uname", return_value=SimpleNamespace(machine="aarch64")), \
@@ -171,3 +174,42 @@ class RackDeployment(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.run_deploy()
         self.assertFalse(self.calls)
+
+    def test_pyverbs_failure_is_only_a_tool_gap(self):
+        def probe(args, **kw):
+            if args[0] == sys.executable:
+                self.assertEqual(args[1:4], ("-I", "-B", "-c"))
+                self.assertIn("from pyverbs import", args[4])
+                self.assertEqual(kw["timeout"], 2)
+                raise subprocess.TimeoutExpired(args, 2)
+            return "arm64" if args[0] == "dpkg" else ""
+
+        with patch("builtins.open", side_effect=lambda name, **kw: io.StringIO("")), \
+                patch("os.uname", return_value=SimpleNamespace(machine="aarch64")), \
+                patch("os.sysconf", return_value=65536), patch("os.path.isfile", return_value=False), \
+                patch("shutil.which", return_value=True), patch("subprocess.check_output", side_effect=probe), \
+                redirect_stdout(io.StringIO()) as raw:
+            exec(compile(deploy._PROBE, "probe", "exec"), {})
+        version, missing, data = json.loads(raw.getvalue())
+        self.assertEqual(missing, ["pyverbs"])
+        self.profiles["tray08"]["missing"] = missing
+        with patch.object(deploy.subprocess, "run", self.ssh), redirect_stdout(self.terminal):
+            self.assertEqual(deploy.check_tools(self.hosts), 0)
+        text = self.terminal.getvalue()
+        self.assertIn("预检工具齐全 17/18", text)
+        self.assertIn("无法导入 pyverbs", text)
+        self.assertIn("python3-pyverbs T08", text)
+        self.assertIn("可用 --start", text)
+
+    def test_pyverbs_skip_is_visible_without_blocking_other_hosts(self):
+        def send(host, stream, boot, hashes, action, log):
+            if host == "tray03":
+                log.write("跳过 python3-pyverbs，依赖不兼容\n待补装 ethtool\n".encode())
+            return ""
+
+        with patch.object(deploy, "_send", send):
+            self.assertEqual(self.run_deploy(plan=True), 0)
+        self.assertIn("T03 跳过 python3-pyverbs", self.terminal.getvalue())
+        self.assertIn("整柜安装预演完成 18/18", self.terminal.getvalue())
+        self.assertIn("待补装 ethtool", (self.logs / "T03.log").read_text(encoding="utf-8"))
+        self.assertIn("本次无可补装软件", deploy._RECEIVE)
