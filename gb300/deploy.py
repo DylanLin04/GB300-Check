@@ -62,7 +62,7 @@ def ssh_command(host, command):
 
 def _runtime_gap(rc, stderr):
     if rc and "sudo:" in stderr.lower():
-        return "permission", "远端 sudo -n 未获授权或无法执行，请管理员核对权限"
+        return "permission", "远端 sudo -n 未获授权或无法执行，请核对 SSH 账号和 sudo 授权"
     if rc == 78:
         return "unsupported", "当前 Python 版本不支持采集程序，需要 Python 3.9 或更高版本"
     if rc in (126, 127):
@@ -229,7 +229,7 @@ def _preparation(results):
             if isinstance(cmd, str):
                 group = offline if cmd in package else onsite
                 group.setdefault(package.get(cmd, cmd), set()).add(f"T{i:02d}")
-    for group, label in ((offline, "离线包可供管理员核对或预演补装"), (onsite, "请现场管理员核对预装和命令路径")):
+    for group, label in ((offline, "离线包中可用的软件包，获准后先预演再补装"), (onsite, "需核对预装项、命令路径和库路径")):
         if group:
             print(label)
             for name, trays in sorted(group.items()):
