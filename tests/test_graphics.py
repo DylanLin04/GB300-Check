@@ -110,6 +110,23 @@ class TestGraphics(unittest.TestCase):
         ctx.data["gpu_imex"] = ctx.data["gpu_imex"].replace("t022", "t02").replace("READY", "NOT READY")
         self.assertEqual(ctx.check("fabric", "IMEX"), "FAIL")
 
+    def test_imex_error_does_not_mask_bad_domain(self):
+        ctx = Snapshot()
+        ctx.rc["gpu_imex"] = 1
+        ctx.data["gpu_imex"] = ctx.data["gpu_imex"].replace("State: UP", "State: DOWN")
+        self.assertEqual(ctx.check("fabric", "IMEX"), "FAIL")
+
+    def test_unsupported_fields_keep_identity_and_do_not_hide_faults(self):
+        ctx = Snapshot()
+        ctx.data["gpu_list"] = ctx.data["gpu_list"].replace("100.0", "[Not Supported]", 1)
+        ctx.data["gpu_xml"] = ctx.data["gpu_xml"].replace("30 C", "Not Supported")
+        self.assertEqual(ctx.check("gpu"), "SKIP")
+        self.assertEqual(ctx.out["gpu", "GPU0"][1]["unsupported_fields"], ["power_w", "hbm_temperature_c"])
+        self.assertEqual(ctx.out["gpu", "GPU0"][1]["uuid"], uid(0))
+        self.assertEqual(ctx.check("gpu", "GPU1"), "PASS")
+        ctx.data["gpu_list"] = ctx.data["gpu_list"].replace("42,", "93,", 1)
+        self.assertEqual(ctx.check("gpu"), "FAIL")
+
     def test_link_evidence(self):
         for old, new, expected in [
             ("50.000", "25.000", "FAIL"),
