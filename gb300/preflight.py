@@ -129,7 +129,6 @@ def coverage(ctx, trays, offline=()):
 
 
 def active_reason(ctx, snapshot, trays, modules=None, offline=()):
-    network = modules is None or "08_network" in modules
     if snapshot.get("interlocks_ok") is not True or snapshot.get("operation_permitted") is not True:
         return "联锁或现场许可未确认，禁止主动验证"
     try:
@@ -156,33 +155,53 @@ def active_reason(ctx, snapshot, trays, modules=None, offline=()):
             or any(not isinstance(x, dict) or not isinstance(x.get("host"), str) for x in bmc)
             or {x["host"]: x.get("power_state") for x in bmc} != expected):
         return "18 台 BMC 的开关机状态与本次检查范围不符"
+    for tray in trays:
+        for row in tray["rows"]:
+            if row["section"] == "host" and row["device"] == "transport" and row["status"] != "PASS":
+                return f'{tray["tray"]} 身份和状态未核实，{row["summary"]}'
+    # Only common protections belong here. Ordinary per-device findings and
+    # earlier functional results must not become a second, implicit rack stop.
     for r in ctx.rows:
-        if not network and r["section"] == "rack" and r["device"] in ("CX-8", "BF3 端口"):
-            continue
-        if r["status"]=="FAIL" or (r["section"]=="rack" and r["status"]!="PASS"):
-            return "机柜检查未通过 " + r["device"]
+        if r["section"] == "rack":
+            if r["device"] in ("NVMe", "CX-8", "BF3 端口", "Grace", "在线核心", "内存节点",
+                               "bmc/firmware", "host/firmware", "software/kernel"):
+                continue
+            if r["status"] != "PASS":
+                return f'机柜检查未通过 {r["device"]}，{r["summary"]}'
+        elif r["status"] == "FAIL":
+            return f'机柜检查未通过 {r["device"]}，{r["summary"]}'
     for tray in trays:
         if tray["tray"] in offline:
             continue
         by = index_rows(tray["rows"])
-        required = [("cpu","Grace"),("cpu","CPU0"),("cpu","CPU1"),("memory","RAM"),("cpu","online"),("cpu","temperature"),("bmc","SDR"),
-                    ("host","boot_id"),("gpu","GPU清单"),("fabric","拓扑"),
-                    ("disk","inventory"),("memory","NUMA0"),("memory","NUMA1")]
-        if network:
-            required.append(("network", "inventory"))
-        required += [(section,"GPU"+str(i)) for section in ("gpu","nvlink","fabric") for i in range(4)]
-        # A missing IMEX query disables this tray's collective. A bad domain
-        # or an ambiguous response still stops the entire active phase.
+        required = [("cpu", "temperature"), ("bmc", "SDR"), ("host", "boot_id"),
+                    ("gpu", "GPU清单")]
+        required += [(section, "GPU"+str(i)) for section in ("gpu", "fabric") for i in range(4)]
+        # A missing counter or unsupported topology query can be isolated
+        # only when every physical link and the shared domain are confirmed.
+        for i in range(4):
+            link = by.get(("nvlink", f"GPU{i}"), {})
+            if link.get("details", {}).get("active_links") != 18:
+                return f'{tray["tray"]} GPU{i} 的 18 条 NVLink 未全部确认就绪'
+        # A query which could not run is distinct from a reported domain
+        # fault, partial node list or conflicting node identity.
         imex = by.get(("fabric", "IMEX"), {})
         info = imex.get("details", {})
-        if not _unavailable(imex) or info.get("domains") or info.get("node_count") or info.get("down"):
+        if (not (_unavailable(imex) or info.get("query_failed") is True)
+                or info.get("domains") or info.get("node_count") or info.get("down")):
             required.append(("fabric", "IMEX"))
         for r in tray["rows"]:
-            if not network and (r["section"] == "network" or
-                                (r["section"] == "baseline" and r["device"].startswith("network/"))):
+            section, device = r["section"], r["device"]
+            # NVMe SMART critical_warning bit 1 is an active temperature alarm.
+            if section == "disk" and (row_warning := r["details"].get("critical_warning")) is not None:
+                if type(row_warning) is not int or row_warning & 0x02:
+                    return f'{tray["tray"]} {device} SMART 温度告警或告警位无效'
+            if (section in ("network", "disk", "function")
+                    or (section == "baseline" and device.startswith(("network/", "disk/", "software/packages/imex")))
+                    or (section == "software" and device in ("nvidia-imex", "nvidia-persistenced"))):
                 continue
             if r["status"] == "FAIL":
-                return f'{tray["tray"]} {r["section"]}/{r["device"]} 异常，{r["summary"]}'
+                return f'{tray["tray"]} {section}/{device} 异常，{r["summary"]}'
         for key in required:
             row = by.get(key, {})
             if row.get("status") != "PASS":
@@ -193,31 +212,77 @@ def active_reason(ctx, snapshot, trays, modules=None, offline=()):
     return ""
 
 
+def limitations(ctx, tray):
+    """Map each blocked action to its own unmet prerequisite."""
+    by = index_rows(tray["rows"])
+    limits = {}
+
+    def require(modules, section, device, row=None):
+        if row is None:
+            row = by.get((section, device), {})
+        if row.get("status") == "PASS":
+            return
+        note = f'{section}/{device} 未通过，{row.get("summary", "无记录")}'
+        for module in modules:
+            limits.setdefault(module, note)
+
+    gpu = ("01_gpu", "02_comm_nvlink")
+    require(gpu, "fabric", "拓扑")
+    for index in range(4):
+        require(gpu, "nvlink", f"GPU{index}")
+    for device in ("Grace", "online", "CPU0", "CPU1"):
+        require(("05_cpu", "06_memory"), "cpu", device)
+    for device in ("RAM", "NUMA0", "NUMA1"):
+        require(("06_memory",), "memory", device)
+    for section, module in (("disk", "07_storage"), ("network", "08_network")):
+        require((module,), section, "inventory")
+    # Positive identity conflicts must never be used to target a device.
+    for row in ctx.rows:
+        if row["section"] == "rack" and row["status"] == "FAIL":
+            if row["device"] in ("NVMe", "CX-8", "BF3 端口"):
+                module = "07_storage" if row["device"] == "NVMe" else "08_network"
+                require((module,), "rack", row["device"], row)
+    for (section, device), row in by.items():
+        if section == "baseline" and row["status"] == "FAIL" and device.startswith(("disk/", "network/")):
+            module = "07_storage" if device.startswith("disk/") else "08_network"
+            require((module,), section, device)
+        if (section, device) == ("software", "nvidia-persistenced") and row["status"] == "FAIL":
+            require(gpu, section, device)
+        if (section, device) in (("software", "nvidia-imex"), ("baseline", "software/packages/imex")):
+            require(("02_comm_nvlink",), section, device)
+    return limits
+
+
 def plan(tray, site, idx, *, peer=None):
     by = index_rows(tray["rows"])
     disks, ports = [], []
     for row in tray["rows"]:
         data = row["details"]
-        skip = _unavailable(row)
-        if row["section"] == "disk" and data.get("namespace") and (row["status"] == "PASS" or skip):
-            disk = dict(device=data["namespace"])
-            if skip:
-                disk.update(skip_reason=data["skip_reason"], skip_note=data["skip_note"])
-            disks.append(disk)
-        if (row["section"] == "network" and re.fullmatch(r"mlx5_[0-9]+:[0-9]+", row["device"])
-                and data.get("role") in ("cx8", "bf3") and (row["status"] in ("PASS", "WARN") or skip)):
-            ports.append(dict(data, rdma_port=row["device"]))
+        if row["section"] == "disk" and data.get("namespace"):
+            target = dict(device=data["namespace"])
+            disks.append(target)
+        elif (row["section"] == "network" and re.fullmatch(r"mlx5_[0-9]+:[0-9]+", row["device"])
+                and data.get("role") in ("cx8", "bf3")):
+            target = dict(data, rdma_port=row["device"])
+            ports.append(target)
+        else:
+            continue
+        if row["status"] != "PASS" and not (row["section"] == "network" and row["status"] == "WARN"):
+            target.update(skip_reason=data["skip_reason"] if _unavailable(row) else "prerequisite",
+                          skip_note=f'{row["device"]} 清点未通过，{row["summary"]}')
     peers = {}
     if peer and peer["tray"] == TRAYS[idx ^ 1]:
-        # Do not send to an unselected, standby, unverified or non-IP peer.
+        # Both endpoints must have an identified, selected, ready IP interface.
         live = {row["details"].get("interface"): row["details"].get("role") for row in peer["rows"]
                 if row["section"] == "network" and row["status"] in ("PASS", "WARN")
                 and not row["details"].get("standby")}
+        local = {p.get("interface") for p in ports if not p.get("skip_reason") and not p.get("standby")}
         peers = {name: pair for name, pair in pairs(site.get("network"), idx).items()
-                 if live.get(name) == pair["role"]}
+                 if name in local and live.get(name) == pair["role"]}
     imex = by.get(("fabric", "IMEX"), {})
+    skip = imex.get("status") != "PASS"
     return dict(boot=by["host","boot_id"]["details"]["boot"], authorized=True,
-                skip_nccl="无法确认 IMEX，跳过本托盘 NCCL。"+imex["summary"] if _unavailable(imex) else "",
-                nccl_reason=imex["details"]["skip_reason"] if _unavailable(imex) else "",
+                skip_nccl="无法确认 IMEX，跳过本托盘 NCCL。" + imex.get("summary", "无记录") if skip else "",
+                nccl_reason=imex["details"]["skip_reason"] if _unavailable(imex) else "prerequisite" if skip else "",
                 uuids=[by["gpu",f"GPU{i}"]["details"]["uuid"] for i in range(4)],
                 facts=dict(disks=disks,ports=ports), peers=peers)
