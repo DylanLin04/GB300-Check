@@ -1,4 +1,5 @@
 """Read-only host inventory adapted from GB300-Test extras, rack and inventory_doc."""
+import errno
 import re
 from pathlib import Path
 
@@ -98,7 +99,7 @@ def _record_cpu(ctx):
                 dict(memory_gib=size, cpu_ids=cpus, source=path), ["host_cores", "sysfs"])
 
 
-def _memory_health(ctx):
+def _memory_health(ctx, sdr_temps=None):
     controllers = _sysfs("/sys/devices/system/edac/mc", "mc[0-9]*")
     if not controllers:
         ctx.add("memory", "EDAC", "UNKNOWN", "未暴露 EDAC 控制器，无法确认内存错误计数")
@@ -109,22 +110,54 @@ def _memory_health(ctx):
         ctx.add("memory", path.name, state, summary,
                 dict(ue=ue, ce=ce, model=ctx.read(str(path / "mc_name")).strip(), source=str(path)), "sysfs")
 
-    readings = {}
+    _temperature(ctx, sdr_temps)
+
+
+def _temperature(ctx, sdr_temps=None):
+    # Generic ACPI and SCMI zones can also describe board or inlet sensors.
+    # Keep them for review, but require an identified CPU source to pass.
+    temps = dict(sdr_temps or {})
+    generic, missing, unused = {}, [], []
+    cpu = re.compile(r"cpu|grace|coretemp|package|soc[-_ ]?thermal", re.I)
+
+    def sample(path, source, name, label=None):
+        # A CPU-related label alone does not make a margin a die temperature.
+        description = name + " " + (label or "")
+        if re.search("margin|offset|delta|limit|threshold|tjmax", description, re.I):
+            return
+        if not cpu.search(description) and not re.search("acpitz|scmi", name, re.I):
+            return
+        identified = cpu.search(description) and not re.search(
+            "inlet|outlet|ambient|exhaust|board|dimm|ddr|memory|hbm|vrm|fan", description, re.I)
+        raw = ctx.read(str(path)).strip()
+        value = _num(raw)
+        if value:
+            (temps if identified else generic)[source] = value / 1000
+        elif identified:
+            error = getattr(ctx, "raw", {}).get("sysfs", {}).get(str(path), {}).get("errno")
+            # An unused, unlabelled hwmon input is not a missing CPU reading.
+            if label == "" and not raw and error in (None, errno.ENODATA):
+                unused.append(source)
+            else:
+                missing.append(source)
+
     for path in _sysfs("/sys/class/thermal", "thermal_zone*"):
         label = ctx.read(str(path / "type")).strip()
-        if re.search("cpu|grace|soc_thermal", label, re.I):
-            readings[f"{path.name} {label}"] = _num(ctx.read(str(path / "temp")).strip())
+        sample(path / "temp", f"{path.name} {label}", label)
     for path in _sysfs("/sys/class/hwmon", "hwmon*/temp*_input"):
         name = ctx.read(str(path.parent / "name")).strip()
-        label = ctx.read(str(path).replace("_input", "_label")).strip()
-        if re.search("cpu|grace|coretemp|package|soc_thermal", name + " " + label, re.I):
-            readings[f"{path.parent.name}/{path.name} {name} {label}"] = _num(ctx.read(str(path)).strip())
-    temps = {name: v / 1000 for name, v in readings.items() if v}
+        label = ctx.read(str(path.with_name(path.name.replace("_input", "_label")))).strip()
+        sample(path, f"{path.parent.name}/{path.name} {name} {label}".strip(), name, label)
     maximum = max(temps.values(), default=None)
-    status = "FAIL" if maximum and maximum >= 95 else "UNKNOWN" if not temps or len(temps) != len(readings) else "PASS"
-    ctx.add("cpu", "temperature", status,
-            "CPU 温度不可读" if maximum is None else f"CPU 温度快照最高 {maximum:.1f} °C",
-            dict(temperature_c=maximum, sensors_c=temps), "sysfs")
+    status = "FAIL" if maximum and maximum >= 95 else "UNKNOWN" if not temps or missing else "PASS"
+    note = "未能确认 CPU 温度" if maximum is None else f"CPU 温度快照最高 {maximum:.1f} °C"
+    if missing:
+        note += f"，{len(missing)} 个 CPU 温度通道读取异常"
+    if generic:
+        note += f"，另有 {len(generic)} 个通道不作为 CPU 温度依据"
+    ctx.add("cpu", "temperature", status, note,
+            dict(temperature_c=maximum, sensors_c=temps, unassigned_c=generic, missing=missing, unused=unused),
+            ["sysfs", "host_sdr"] if sdr_temps else "sysfs")
 
 
 def _dmi(ctx):
@@ -181,6 +214,84 @@ def _dmi(ctx):
                     f"{kind} 记录不足或读取失败，识别 {count} 条", evidence="host_dmi")
 
 
+def _diagnostic(ctx, key):
+    return getattr(ctx, "raw", {}).get(key, {}).get("stderr", "").strip()
+
+
+def _sdr_alarm(key, state, value):
+    alert_codes = {"cr", "nr", "nc", "lnc", "lcr", "lnr", "unc", "ucr", "unr", "fail", "critical", "warning"}
+    if state in alert_codes:
+        return True
+    # Some discrete sensors describe the fault in their name, others in
+    # the reading itself. Presence and a real alarm may appear together.
+    reading = re.sub(r"\bno\s+(?:(?:critical|thermal|power supply)\s+)?"
+                     r"(?:faults?|failures?|alarms?|errors?|trip|shutdown|leak(?:age)?|intrusion)\b"
+                     r"(?:\s+detected)?", "", value, flags=re.I)
+    if re.search(r"\b(fail(?:ed|ures?)?|faults?|trip|critical|alarms?|shutdown|errors?|overheat|"
+                 r"over[- ]?temp(?:erature)?|non[- ]?recoverable|degraded|lost|intrusion|leak(?:age)?)\b",
+                 reading, re.I):
+        return True
+    fault_name = re.search("trip|prochot|fault|alarm|alert|fail|intrusion|overheat|leak|shutdown|critical", key, re.I)
+    return bool(fault_name and re.search(
+        r"(?:^|[,|;])\s*(?:state\s+asserted|assertion\s+of\s+state|asserted)(?=$|[,|;\s])", reading, re.I))
+
+
+def _sdr(ctx):
+    rc, raw = ctx.cmd("host_sdr", ["ipmitool", "sdr", "elist", "all"], seconds=35)
+    read_error = bool(re.search(r"\b(failed|failure|errors?|unable to|cannot|could not|timed out|timeout|"
+                                r"invalid response|no response|truncated|denied)\b", _diagnostic(ctx, "host_sdr"), re.I))
+    sensors, alarms, unknown, inactive = [], [], [], []
+    cpu_temps = {}
+    valid = measured = 0
+    for line in raw.splitlines():
+        cells = [s.strip() for s in line.split("|", 4)]
+        if len(cells) != 5 or not cells[0]:
+            if line.strip():
+                unknown.append(line[:80])
+            continue
+        key, state, value = cells[0], cells[2].lower(), cells[4]
+        sensors.append({"sensor": key, "state": state, "reading": value})
+        if _sdr_alarm(key, state, value):
+            alarms.append(key)
+            continue
+        no_data = value.lower() in ("", "na", "n/a", "disabled", "no reading", "not available", "ns", "-")
+        absent = re.search(r"\b(?:device absent|entity absent|device removed|not present)\b", value, re.I)
+        critical = re.search(r"cpu|grace|gpu|hbm|thermal|fan|inlet|ambient|exhaust|psu|power|pwr|"
+                             r"interlock|voltage|vrm|vdd", key, re.I)
+        event_only = re.fullmatch(r"event[- ]only", value, re.I)
+        if state in ("ok", "ns", "na", "disabled") and (event_only or ((no_data or absent) and not critical)):
+            inactive.append(key)
+        elif state != "ok" or no_data or absent or not _valid(value):
+            unknown.append(key)
+        else:
+            # Do not treat thermal margins, limits or VRM temperatures as CPU die temperatures.
+            match = re.fullmatch(r"([+-]?[0-9]{1,3}(?:\.[0-9]+)?)\s*(?:degrees?\s*|°)?C", value, re.I)
+            if match and re.fullmatch(r"(?:cpu|grace)[ _-]*\d*(?:[ _-]*(?:die|pkg|package))?"
+                                      r"(?:[ _-]*temp(?:erature)?)?", key, re.I):
+                if float(match[1]) <= 0:
+                    unknown.append(key)
+                    continue
+                name = f"SDR {cells[1]} {key}"
+                cpu_temps[name] = max(cpu_temps.get(name, 0), float(match[1]))
+            valid += 1
+            # A list of present devices alone is not evidence of live monitoring.
+            reading = match or re.fullmatch(
+                r"([+]?\d+(?:\.\d+)?)\s*(?:[mk]?(?:volts?|watts?|amps?|[VAW])|rpm)", value, re.I)
+            if reading and float(reading[1]) > 0:
+                measured += 1
+    state = "FAIL" if alarms else "UNKNOWN" if rc or read_error or unknown or not measured else "PASS"
+    note = (f"传感器 {len(sensors)}，有效 {valid}，其中实测 {measured}，事件或未启用 {len(inactive)}，"
+            f"告警 {alarms}，待核 {len(unknown)}")
+    if rc or read_error:
+        note += "，读取不完整，请查 host_sdr"
+    if not measured:
+        note += "，未取得正值的温度、电压、电流、功率或转速读数"
+    details = dict(sensors=sensors, alarms=alarms, unknown=unknown, inactive=inactive,
+                   valid=valid, measured=measured, read_error=read_error)
+    ctx.add("bmc", "SDR", state, note, details, "host_sdr")
+    return cpu_temps if state == "PASS" else {}
+
+
 def _bmc(ctx):
     rc, raw = ctx.cmd("host_bmc", ["ipmitool", "mc", "info"])
     info = _fields(raw)
@@ -200,33 +311,18 @@ def _bmc(ctx):
     complete = records and all(_valid(r["model"] or "") and _valid(r["serial"] or "") for r in records)
     ctx.add("bmc", "FRU", "PASS" if not rc and complete else "UNKNOWN",
             f"FRU 记录 {len(records)}，逐件核对型号和序列号", dict(devices=records), "host_fru")
-    rc, raw = ctx.cmd("host_sdr", ["ipmitool", "sdr", "elist", "all"], seconds=6)
-    alert_codes = {"cr", "nr", "nc", "lnc", "lcr", "lnr", "unc", "ucr", "unr"}
-    sensors, alarms, unknown = [], [], []
-    for line in raw.splitlines():
-        cells = [s.strip() for s in line.split("|")]
-        if len(cells) < 5:
-            if line.strip():
-                unknown.append(line[:80])
-            continue
-        key, state, value = cells[0], cells[2].lower(), cells[4]
-        sensors.append({"sensor": key, "state": state, "reading": value})
-        if state in alert_codes or re.search(
-                r"(?<!no )\b(failure|fault|trip|critical|alarm|detected|shutdown)\b", value, re.I):
-            alarms.append(key)
-        elif state != "ok" or not _valid(value) or value.lower() in ("na", "disabled", "no reading"):
-            unknown.append(key)
-    state = "FAIL" if alarms else "UNKNOWN" if rc or unknown or not sensors else "PASS"
-    ctx.add("bmc", "SDR", state, f"传感器 {len(sensors)}，告警 {alarms}，待核 {len(unknown)}",
-            dict(sensors=sensors, alarms=alarms, unknown=unknown), "host_sdr")
+    cpu_temps = _sdr(ctx)
     rc, raw = ctx.cmd("host_sel", ["ipmitool", "sel", "list", "last", "32"], seconds=4)
     events = [line for line in raw.splitlines() if "|" in line]
     flagged = [line for line in events if re.search(
         r"critical|uncorrectable|non-recoverable|thermal trip|overheat|fault|failure|error|shutdown|threshold", line, re.I)]
-    empty = raw.strip().lower().rstrip(".") == "sel has no entries"
+    # Some ipmitool builds send the empty-log notice to stderr.
+    message = "\n".join(filter(None, (raw.strip(), _diagnostic(ctx, "host_sel"))))
+    empty = message.lower().rstrip(".") == "sel has no entries"
     state = "WARN" if flagged else "UNKNOWN" if rc or not (events or empty) else "PASS"
     ctx.add("bmc", "SEL", state, f"最近 {len(events)} 条历史事件，{len(flagged)} 条需复核",
             dict(events=len(events), flagged=flagged), "host_sel")
+    return cpu_temps
 
 
 def _aer_total(text, label):
@@ -240,21 +336,34 @@ def _pci(ctx):
     entries = re.findall(r"(?im)^([0-9a-f]{4,8}:[0-9a-f]{2}:[0-9a-f]{2}\.[0-7])\s+(.+)$", text)
     links = {}
     covered = 0
+    unavailable, partial = [], []
     faults, corrected, idle_ports = [], [], []
     for addr, name in entries:
         path = f"/sys/bus/pci/devices/{addr}/"
         counters = {}
+        exposed = False
         for key, label in (("correctable", "COR"), ("nonfatal", "NONFATAL"), ("fatal", "FATAL")):
-            count = _aer_total(ctx.read(path + "aer_dev_" + key), label)
+            node = path + "aer_dev_" + key
+            raw = ctx.read(node)
+            entry = getattr(ctx, "raw", {}).get("sysfs", {}).get(node, {})
+            # ENOENT on every counter is common on integrated devices and
+            # firmware-managed platforms. Permission and I/O errors are different.
+            if raw or (entry and entry.get("errno") != errno.ENOENT):
+                exposed = True
+            count = _aer_total(raw, label)
             counters[key] = count
             if count:
                 (corrected if key == "correctable" else faults).append(addr)
-        if None not in counters.values():
-            covered += 1
         speed = ctx.read(path + "current_link_speed").strip()
         width = ctx.read(path + "current_link_width").strip()
-        if speed or width or any(v is not None for v in counters.values()):
+        if speed or width or exposed:
             links[addr] = dict(model=name, speed=speed, width=width, aer=counters)
+            if None not in counters.values():
+                covered += 1
+            elif exposed:
+                partial.append(addr)
+            else:
+                unavailable.append(addr)
         # Integrated PCI functions often advertise no physical link (0/Unknown).
         # Only classify a zero width as down on a link-capable endpoint.
         if width == "0" and _num(ctx.read(path + "max_link_width").strip()) in (1, 2, 4, 8, 12, 16, 32):
@@ -265,12 +374,24 @@ def _pci(ctx):
     ctx.add("pci", "PCI", "PASS" if got else "UNKNOWN",
             f"PCI 枚举 {len(entries)} 个功能，型号和厂商 ID 见清单",
             dict(functions=len(entries)), "host_pci")
-    state = "FAIL" if faults else "WARN" if corrected else (
-        "PASS" if got and covered and covered == len(links) else "UNKNOWN")
+    if faults:
+        state = "FAIL"
+    elif not got or partial or not links:
+        state = "UNKNOWN"
+    elif not covered:
+        state = "SKIP"
+    elif corrected or unavailable:
+        state = "WARN"
+    else:
+        state = "PASS"
+    details = dict(links=links, faults=sorted(set(faults)), corrected=sorted(set(corrected)),
+                   idle_bridge_ports=idle_ports, unavailable=unavailable, partial=partial)
+    if state == "SKIP":
+        details.update(skip_reason="unsupported", skip_note="系统未暴露 PCIe AER 计数，请复核固件和内核记录")
     ctx.add("pci", "PCIe-AER", state,
-            f"可读完整计数 {covered}/{len(links)} 个链路，累计不可纠正或链路异常 {len(set(faults))}，可纠正 {len(set(corrected))}",
-            dict(links=links, faults=sorted(set(faults)), corrected=sorted(set(corrected)),
-                 idle_bridge_ports=idle_ports), ["host_pci", "sysfs"])
+            f"AER 计数完整 {covered}/{len(links)}，未暴露 {len(unavailable)}，读取不全 {len(partial)}，"
+            f"已发现不可纠正错误或断链 {len(set(faults))}，可纠正错误 {len(set(corrected))}",
+            details, ["host_pci", "sysfs"])
 
 
 def _software(ctx):
@@ -315,9 +436,15 @@ def _software(ctx):
 
 
 def collect(ctx):
-    for section, fn in (("cpu", _record_cpu), ("memory", _memory_health), ("host", _dmi),
-                        ("pci", _pci), ("software", _software), ("bmc", _bmc)):
+    def section(name, fn, *args):
         try:
-            fn(ctx)
+            return fn(ctx, *args)
         except (OSError, ValueError, IndexError, TypeError, KeyError) as exc:
-            ctx.add(section, fn.__name__, "UNKNOWN", f"采集或解析不完整，{type(exc).__name__}")
+            ctx.add(name, fn.__name__, "UNKNOWN", f"采集或解析不完整，{type(exc).__name__}")
+
+    section("cpu", _record_cpu)
+    section("host", _dmi)
+    section("pci", _pci)
+    section("software", _software)
+    sdr_temps = section("bmc", _bmc)
+    section("memory", _memory_health, sdr_temps)
