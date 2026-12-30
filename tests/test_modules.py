@@ -1,4 +1,5 @@
 """Offline module dispatch checks using synthetic tray facts."""
+import json
 import unittest
 from contextlib import ExitStack
 from types import SimpleNamespace
@@ -58,11 +59,56 @@ class SelectedModules(unittest.TestCase):
         self.assertEqual(rows[-1]["device"], "stop")
         self.tiny.assert_not_called()
 
-    def test_missing_disk_permissions_stop_later_actions(self):
+    def test_unclassified_skip_stops_later_actions(self):
         self.host.return_value = [dict(item="nvme/nvme0n1", status="SKIP", detail="permission")]
         rows = self.run_plan(modules=["07_storage", "01_gpu"])
         self.assertEqual(rows[-1]["device"], "stop")
         self.tiny.assert_not_called()
+
+    def test_tagged_host_skip_and_partial_peers_allow_matrix(self):
+        self.host.return_value = [
+            dict(item="nvme/nvme0n1", status="SKIP", detail="权限不足", skip_reason="permission"),
+            dict(item="icmp/p0", status="PASS", detail="应答"),
+            dict(item="icmp/p1", status="SKIP", detail="未配置此接口对端")]
+        rows = self.run_plan(modules=["07_storage", "08_network", "01_gpu"], peers={"p0": {}})
+        self.assertEqual(rows[0]["details"]["skip_reason"], "permission")
+        self.assertEqual([r["device"] for r in rows[3:]], [f"GPU{i}" for i in range(4)])
+        self.assertEqual(self.tiny.call_count, 4)
+
+    def test_missing_library_is_not_loaded_again(self):
+        for scope, calls in (("cuda", ["matrix"]), ("matrix", ["matrix", "nccl"])):
+            with self.subTest(scope=scope):
+                self.tiny.reset_mock()
+                self.tiny.side_effect = [("SKIP", "不支持", dict(unavailable=scope, skip_reason="unsupported")),
+                                         ("PASS", "ok", {})]
+                rows = self.run_plan(modules=["01_gpu", "02_comm_nvlink"])
+                self.assertEqual([c.args[2] for c in self.tiny.call_args_list], calls)
+                self.assertEqual(len(rows), 5)
+                self.assertEqual(rows[-1]["status"], "SKIP" if scope == "cuda" else "PASS")
+                self.assertTrue(all(r["evidence"] == ["once_GPU0"] for r in rows if r["status"] == "SKIP"))
+                self.assertEqual(self.guard.call_args.args[2], "gate_after")
+
+    def test_plan_blocks_only_nccl(self):
+        rows = self.run_plan(modules=["01_gpu", "02_comm_nvlink"], skip_nccl="不支持 IMEX")
+        self.assertEqual(self.tiny.call_count, 4)
+        self.assertEqual(rows[-1]["device"], "NCCL")
+        self.assertEqual(rows[-1]["status"], "SKIP")
+        self.assertEqual(rows[-1]["details"], {"skip_reason": "unsupported"})
+        self.assertEqual(rows[-1]["evidence"], [])
+        rows = self.run_plan(modules=["02_comm_nvlink"], skip_nccl=True)
+        self.assertEqual(rows[-1]["device"], "stop")
+        self.assertEqual(self.tiny.call_count, 4)
+
+    def test_unknown_gpu_skip_and_after_guard_stop(self):
+        self.tiny.return_value = ("SKIP", "身份不匹配", {})
+        rows = self.run_plan(modules=["01_gpu", "02_comm_nvlink"])
+        self.assertEqual(rows[-1]["device"], "stop")
+        self.tiny.assert_called_once()
+        self.tiny.return_value = ("SKIP", "不支持", dict(unavailable="cuda", skip_reason="missing_tool"))
+        self.guard.side_effect = ["", "", "温度异常"]
+        rows = self.run_plan(modules=["01_gpu", "02_comm_nvlink"])
+        self.assertEqual(rows[-1]["device"], "stop")
+        self.assertEqual(rows[-1]["summary"], "温度异常")
 
     def test_guard_and_timeout_stop_without_retries(self):
         self.guard.return_value = "busy"
@@ -73,6 +119,23 @@ class SelectedModules(unittest.TestCase):
         self.assertEqual(rows[-1]["device"], "stop")
         self.tiny.assert_not_called()
         self.host.assert_not_called()
+
+
+class ChildResponse(unittest.TestCase):
+    def test_only_explicit_missing_capability_allows_continue(self):
+        ids = ["GPU-0"]
+        child = dict(mode="matrix", uuids=ids, status="SKIP", message="不支持",
+                     unavailable="matrix", skip_reason="unsupported")
+        for extra in ({}, {"mode": "nccl"}, {"uuids": []}, {"status": "FAIL"}, {"unavailable": "nccl"},
+                      {"skip_reason": "other"}, {"message": None}):
+            with self.subTest(extra=extra), patch.object(power.subprocess, "run") as run:
+                run.return_value = Mock(returncode=77, stdout=json.dumps(dict(child, **extra)).encode(), stderr=b"")
+                ctx = Context("T01", "tray01", ["tray01"])
+                state, note, data = power.tiny_once(ctx, "", "matrix", ids, "once_GPU0")
+                self.assertEqual(state, "UNKNOWN" if extra else "SKIP")
+                self.assertEqual(data, {} if extra else child)
+                self.assertEqual(ctx.raw["once_GPU0"]["rc"], 77)
+                self.assertEqual(run.call_args.kwargs["timeout"], 9)
 
 
 class HostModules(unittest.TestCase):
