@@ -1,6 +1,84 @@
 #!/usr/bin/env bash
 # NVIDIA GB300 NVL72 整柜配置检查与单次功能验证总入口
 set -euo pipefail
+
+# 只把已核准的操作交给 T01。跳板机无需安装其余文件。
+forward_usage() {
+  cat >&2 <<'USAGE'
+用法  bash run_gb300.sh --via-t01 T01的SSH别名 操作
+  --deploy --powered-safe
+  --start --powered-safe
+  --run 01,02 --powered-safe
+  --finish 测试编号
+--run 可选 01、02 或 01,02。仅 --start 和 --run 可在末尾加
+--functional --attended，之后可加 --trays T01,T03 或 --trays T01-T17。
+SSH_USER=root 与 GB300_SUDO=1 二选一，仅影响 T01 访问托盘的权限。
+跳板机登录 T01 用 SSH 别名中配置的账号。请先核对并保存主机指纹。
+USAGE
+  exit 2
+}
+
+forward_to_t01() {
+  local LC_ALL=C target=${1-} privilege='' tray='T(0[1-9]|1[0-8])' prev='' item
+  local -a slots
+  [[ "$target" =~ ^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,252}$ ]] || forward_usage
+  shift
+  case "${SSH_USER-}:${GB300_SUDO-}" in
+    :) ;;
+    root:) privilege=' SSH_USER=root' ;;
+    :1) privilege=' GB300_SUDO=1' ;;
+    *) forward_usage ;;
+  esac
+  unset SSH_USER GB300_SUDO HOSTS_FILE ACCEPT_CONFIG RACK_DEVICES REPORT_DIR
+  # OpenSSH hands a single command to the remote shell. Rebuild it only from
+  # fixed tokens and individually validated numbers. Never accept paths.
+  local command="exec env -u SSH_USER -u GB300_SUDO$privilege bash /opt/gb300-check/run_gb300.sh"
+  case "${1-}" in
+    --deploy)
+      [[ $# == 2 && "$2" == --powered-safe ]] || forward_usage
+      command+=' --deploy --powered-safe' ;;
+    --finish)
+      [[ $# == 2 && "$2" =~ ^[0-9]{8}_[0-9]{6}(_[0-9]{6})?$ ]] || forward_usage
+      command+=" --finish $2" ;;
+    --start|--run)
+      command+=" $1"
+      if [[ "$1" == --run ]]; then
+        [[ "${2-}" =~ ^(01|02|01,02)$ ]] || forward_usage
+        command+=" $2"
+        shift
+      fi
+      [[ "${2-}" == --powered-safe ]] || forward_usage
+      command+=' --powered-safe'
+      shift 2
+      if (( $# )); then
+        [[ "$1" == --functional && "${2-}" == --attended ]] || forward_usage
+        command+=' --functional --attended'
+        shift 2
+        if (( $# )); then
+          [[ $# == 2 && "$1" == --trays ]] || forward_usage
+          [[ "$2" =~ ^$tray(-$tray|([,]$tray){0,17})$ ]] || forward_usage
+          IFS=,- read -r -a slots <<< "$2"
+          for item in "${slots[@]}"; do
+            [[ "$prev" < "$item" ]] || forward_usage
+            prev=$item
+          done
+          command+=" --trays $2"
+        fi
+      fi ;;
+    *) forward_usage ;;
+  esac
+  echo '由 T01 执行，配置、报告和结果包均在 T01。跳板机登录账号由 SSH 别名指定。' >&2
+  exec ssh -n -T -o BatchMode=yes -o StrictHostKeyChecking=yes -o UpdateHostKeys=no \
+    -o ClearAllForwardings=yes -o ForwardAgent=no -o ForwardX11=no -o PermitLocalCommand=no \
+    -o ControlPath=none -o ConnectTimeout=6 -o ServerAliveInterval=5 -o ServerAliveCountMax=2 \
+    -- "$target" "$command"
+}
+
+if [[ "${1-}" == --via-t01 ]]; then
+  shift
+  forward_to_t01 "$@"
+fi
+
 source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/scripts/common.sh"
 
 if (( $# == 0 )); then
