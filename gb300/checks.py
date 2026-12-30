@@ -265,9 +265,14 @@ def _nvlink(ctx):
                 ["gpu_links", "gpu_errors"])
 
 
+def strip_ansi(text):
+    # Parse a copy only. Keep the driver's original output in raw/gpu_topo.
+    return re.sub(r"\x1b\[[0-?]*[ -/]*[@-~]", "", text)
+
+
 def _topology(ctx):
     rc, text = ctx.cmd("gpu_topo", ["nvidia-smi", "topo", "-m"], seconds=5)
-    lines = [s.split() for s in text.splitlines() if s.strip()] if not rc else []
+    lines = [s.split() for s in strip_ansi(text).splitlines() if s.strip()] if not rc else []
     rows = [r for r in lines[1:] if re.fullmatch("GPU[0-9]+", r[0])]
     labels = [f"GPU{i}" for i in range(4)]
     if (not lines or lines[0][:4] != labels or sorted(r[0] for r in rows) != labels
@@ -290,26 +295,42 @@ def _topology(ctx):
 
 def _imex(ctx):
     rc, text = ctx.cmd("gpu_imex", ["nvidia-imex-ctl", "-N"], seconds=5)
+    text = strip_ansi(text)
     domains = re.findall(r"(?im)^\s*Domain State\s*:\s*(\S+)", text)
     nodes = [s for s in text.splitlines() if re.match(r"^\s*Node\s+#\d+\b", s, re.I)]
     missing, down = [], []
-    for host in ctx.hosts:
+    expected = getattr(ctx, "imex_hosts", None) or ctx.hosts
+    ids = [int(re.match(r"^\s*Node\s+#(\d+)", line, re.I)[1]) for line in nodes]
+    matches = set()
+    off = getattr(ctx, "imex_off", [])
+    for host in [*expected, *off]:
         pattern = r"(?<![\w.-])" + re.escape(host) + r"(?![\w.-])"
         rows = [line for line in nodes if re.search(pattern, line, re.I)]
+        if host in off and not rows:
+            continue
         if len(rows) != 1:
             missing.append(host)
+        elif rows[0] in matches:
+            missing.append(host)
+        elif host in off:
+            if re.search(r"-\s*\*?(?:DOWN|DISCONNECTED|OFFLINE)\*?(?:\s|$)", rows[0], re.I):
+                matches.add(rows[0])
+            else:
+                missing.append(host)
         elif not re.search(r"-\s*\*?READY\*?(?:\s|$)", rows[0], re.I):
             down.append(host)
+        else:
+            matches.add(rows[0])
     if any(s.upper() != "UP" for s in domains) or down:
         status, note = "FAIL", "IMEX 域异常或节点未就绪"
     elif rc:
         status, note = "UNKNOWN", "IMEX 查询失败"
-    elif len(domains) != 1 or missing or len(nodes) != len(ctx.hosts):
+    elif len(domains) != 1 or missing or len(nodes) != len(matches) or len(set(ids)) != len(nodes):
         status, note = "UNKNOWN", "IMEX 域或节点清单无法核对"
     else:
-        status, note = "PASS", f"IMEX 域 UP，{len(nodes)} 台就绪"
+        status, note = "PASS", f"IMEX 域 UP，{len(expected)} 台就绪"
     ctx.add("fabric", "IMEX", status, note,
-            dict(domains=domains, node_count=len(nodes), missing=missing, down=down), "gpu_imex")
+            dict(domains=domains, node_count=len(nodes), expected=expected, off=off, missing=missing, down=down), "gpu_imex")
 
 
 def collect(ctx):
