@@ -74,6 +74,15 @@ class Functional(unittest.TestCase):
                 self.assertEqual([r["status"] for r in rows], [expected] * 6)
                 self.assertEqual(action.call_count, 1 if expected == "SKIP" else 6)
 
+    def test_automatic_pair_never_sends_via_a_gateway(self):
+        addr = [{"ifname": "p0", "addr_info": [{"local": "10.20.1.3"}]}]
+        for key in ("gateway", "via", "multipath"):
+            route = [{"dev": "p0", key: "10.20.1.1"}]
+            with patch.object(fn, "_ip_json", side_effect=[addr, route]), patch.object(fn, "_bounded") as ping:
+                state, _ = fn._ping("p0", dict(src="10.20.1.3", dst="10.20.1.4", automatic=True), 10)
+                self.assertEqual(state, "INCOMPLETE")
+                ping.assert_not_called()
+
     def test_netlink_denied_is_distinct_from_invalid_role(self):
         with patch.object(fn, "_bounded", return_value=Mock(
                 returncode=1, stderr=b"Cannot open netlink socket: Operation not permitted\n")) as action:
