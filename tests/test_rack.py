@@ -37,6 +37,7 @@ class RackRun(unittest.TestCase):
                  addresses=[f"10.10.{i}.{n}" for n in range(1, 19)])
             for i in range(6)]
         self.snapshot["captured_at"] = dt.datetime.now(dt.timezone.utc).isoformat()
+        self.automatic = False
         self.after_tray = None
         self.exclude = set()
         self.scoped = False
@@ -106,7 +107,19 @@ class RackRun(unittest.TestCase):
         add("network", "inventory", "FAIL" if issue == "ports" else "PASS")
         for j in range(6):
             add("network", f"mlx5_{j}:1", interface=f"net{j}", role="cx8" if j < 4 else "bf3",
-                serial=f"cx{i}-{j}" if j < 4 else f"bf3{i+1}", firmware="1.0")
+                serial=f"cx{i}-{j}" if j < 4 else f"bf3{i+1}", firmware="1.0",
+                ipv4_cidrs=[f"10.10.{j}.{i+1}/24"])
+        if self.fault == "duplicate_ip" and i == 2:
+            ctx.rows[-6]["details"]["ipv4_cidrs"] = ["10.10.0.2/24"]
+        if self.fault == "missing_hbm" and i == 1:
+            app.preflight.index_rows(ctx.rows)["gpu", "GPU1"]["details"]["hbm_temperature_c"] = None
+        if self.fault == "missing_cpu_temp" and i == 1:
+            app.preflight.index_rows(ctx.rows)["cpu", "temperature"].update(status="UNKNOWN", details={})
+        if self.fault == "ambiguous" and i == 0:
+            ctx.rows[-5]["details"]["ipv4_cidrs"] = ["10.10.0.38/24"]
+        if self.fault == "missing_smi" and i == 1:
+            ctx.rows = [r for r in ctx.rows if r["section"] not in ("gpu", "nvlink", "fabric")]
+            add("gpu", "GPU清单", "SKIP", skip_reason="missing_tool", skip_note="缺少 nvidia-smi")
         if i == 2 and self.fault in ("bad_disk", "bad_controller", "bad_port", "no_lscpu"):
             by = app.preflight.index_rows(ctx.rows)
             if self.fault == "bad_disk":
@@ -130,10 +143,14 @@ class RackRun(unittest.TestCase):
         self.assertCountEqual(self.reads, set(range(18)) - self.exclude)
         self.assertTrue(active["authorized"])
         self.assertEqual(active["boot"], boot(i))
-        self.assertEqual(active["uuids"], cards(i))
+        if self.fault == "missing_smi" and i == 1:
+            self.assertNotIn("01_gpu", active["modules"])
+            self.assertNotIn("02_comm_nvlink", active["modules"])
+        else:
+            self.assertEqual(active["uuids"], cards(i))
         self.assertEqual(len(active["facts"]["disks"]), 3)
         self.assertEqual(len(active["facts"]["ports"]), 6)
-        if not self.scoped and self.fault not in ("ports", "bad_port") and "08_network" in active["modules"]:
+        if not self.automatic and not self.scoped and self.fault not in ("ports", "bad_port") and "08_network" in active["modules"]:
             self.assertEqual(len(active["peers"]), 6)
             self.assertEqual(active["peers"]["net0"]["dst"], f"10.10.0.{(i ^ 1)+1}")
         self.plans[i] = active
@@ -181,8 +198,11 @@ class RackRun(unittest.TestCase):
         self.reads, self.active, self.actions = [], [], []
         self.options, self.plans = {}, {}
         (self.root / "hosts").write_text("\n".join(self.hosts))
-        (self.root / "site.json").write_text(json.dumps(self.site))
-        if self.split_export:
+        if not self.automatic:
+            (self.root / "site.json").write_text(json.dumps(self.site))
+        if self.automatic:
+            self.assertFalse((self.root / "snapshot.json").exists() or (self.root / "site.json").exists())
+        elif self.split_export:
             data = dict(self.snapshot)
             folder = self.root / "snapshot.json"
             folder.mkdir(exist_ok=True)
@@ -193,7 +213,12 @@ class RackRun(unittest.TestCase):
         else:
             (self.root / "snapshot.json").write_text(json.dumps(self.snapshot))
         out = self.root / ("output-" + str(len(list(self.root.glob("output-*")))))
-        args = app.parse(self.args + (self.flags if active else []) + ["--output", str(out)])
+        with patch.dict("os.environ", {"RACK_DEVICES": str(self.root / "absent"),
+                                      "HOSTS_FILE": str(self.root / "hosts")}):
+            args = app.parse(self.args + (self.flags if active else []) + ["--output", str(out)])
+        if self.automatic:
+            self.assertTrue(args.automatic and args.rack and args.functional)
+            self.assertFalse(args.site or args.snapshot)
 
         def read(ctx, path):
             self.assertEqual(path, "/proc/sys/kernel/random/boot_id")
@@ -205,7 +230,7 @@ class RackRun(unittest.TestCase):
             self.assertEqual(argv[0], "nvidia-smi")
             ctx.raw[key] = {"simulated": True}
             if key.endswith("_busy"):
-                return 0, "GPU-active" if self.fault == "busy" else ""
+                return 0, "GPU-active" if self.fault == "busy" or (self.fault == "busy_one" and ctx.tray == "T03") else ""
             if key.endswith("_hbm"):
                 ids = cards(int(ctx.tray[1:]) - 1)
                 if self.fault == "unrelated":
@@ -231,6 +256,97 @@ class RackRun(unittest.TestCase):
         self.result = doc["rows"]
         self.folder = folder
         return rc
+
+    def use_hosts_only(self, *command):
+        self.args = list(command or ["--start"])
+        self.flags = []
+        self.automatic = True
+
+    def test_hosts_only_all_actions_once_and_no_invented_management_health(self):
+        self.use_hosts_only()
+        self.assertEqual(self.invoke(), 1)
+        self.assertEqual(self.active, list(range(18)))
+        self.assertEqual(len(self.actions), 90)
+        for i in range(18):
+            self.assertEqual([(mode, ids) for slot, mode, ids in self.actions if slot == f"T{i+1:02d}"],
+                             [("matrix", [uid]) for uid in cards(i)] + [("nccl", cards(i))])
+            peers = self.plans[i]["peers"]
+            self.assertEqual(len(peers), 6)
+            self.assertEqual(peers["net0"]["dst"], f"10.10.0.{(i^1)+1}")
+        self.assertEqual({r["device"]: r["status"] for r in self.result if r["section"] == "management"},
+                         {k: "SKIP" for k in ("nvlink", "psu", "oob", "bf3", "rack_w")})
+        self.assertIn("矩阵校验 72/72", self.stdout)
+        self.assertIn("NCCL 18/18", self.stdout)
+        self.assertFalse(any(r["section"] == "baseline" for r in self.result))
+        self.assertEqual(session.replay(self.folder, True), "INCOMPLETE")
+        self.assertTrue(session.delivery_path(self.folder).exists())
+
+    def test_hosts_only_one_problem_does_not_hide_later_devices(self):
+        self.use_hosts_only()
+        for issue in ("offline", "read_error", "alarm", "hot", "busy_one", "missing_smi"):
+            with self.subTest(issue=issue):
+                self.fault = issue
+                self.assertNotEqual(self.invoke(), 0)
+                self.assertEqual(len(self.actions), 17*5)
+                self.assertIn(("T15", "nccl", cards(14)), self.actions)
+                self.assertTrue(any(r["section"] == "function" and r["status"] == "SKIP" for r in self.result))
+                if issue == "missing_smi":
+                    self.assertTrue(any(r["tray"] == "T02" and r["device"] == "cpu/core0"
+                                        and r["status"] == "PASS" for r in self.result))
+
+    def test_hosts_only_unresolved_peer_is_not_a_target_in_either_direction(self):
+        self.use_hosts_only("--run", "08", "--trays", "T01,T02")
+        self.fault = "ambiguous"
+        self.assertEqual(self.invoke(), 1)
+        self.assertEqual(self.active, [0, 1])
+        self.assertFalse(self.actions)
+        for plan in self.plans.values():
+            self.assertEqual(set(plan["peers"]), {"net2", "net3", "net4", "net5"})
+
+    def test_hosts_only_duplicate_ip_on_another_tray_excluded_even_for_partial_run(self):
+        self.use_hosts_only("--run", "08", "--trays", "T01,T02")
+        self.fault = "duplicate_ip"
+        self.invoke()
+        for plan in self.plans.values():
+            self.assertEqual(set(plan["peers"]), {f"net{i}" for i in range(1, 6)})
+        self.assertTrue(any(r["device"] == "重复 IPv4" for r in self.result))
+
+    def test_unavailable_sensor_skips_only_dependent_actions(self):
+        self.use_hosts_only()
+        self.fault = "missing_hbm"
+        self.invoke()
+        self.assertIn("05_cpu", self.plans[1]["modules"])
+        self.assertNotIn("01_gpu", self.plans[1]["modules"])
+        self.fault = "missing_cpu_temp"
+        self.invoke()
+        self.assertIn("01_gpu", self.plans[1]["modules"])
+        self.assertNotIn("05_cpu", self.plans[1]["modules"])
+        self.assertNotIn("06_memory", self.plans[1]["modules"])
+        self.fault = "trip"
+        self.invoke()
+        self.assertEqual(self.active, list(range(18)))
+        self.assertEqual([(m, ids) for t, m, ids in self.actions if t == "T03"], [("matrix", [cards(2)[0]])])
+
+    def test_hosts_only_does_not_repeat_or_overlap_actions(self):
+        self.use_hosts_only()
+        self.fault = "duplicate"
+        self.invoke()
+        self.assertEqual(self.active, list(range(1, 17)))
+        self.fault = "transport"
+        self.invoke()
+        self.assertEqual(self.active, [0, 1, 2])
+        self.fault = "wrong_head"
+        self.invoke()
+        self.assertFalse(self.actions)
+
+    def test_hosts_only_targeted_gpu_check_needs_no_network_or_switch_data(self):
+        self.use_hosts_only("--run", "01,02", "--trays", "T03")
+        self.fault = "topo"
+        self.invoke()
+        self.assertEqual(self.active, [2])
+        self.assertEqual([mode for _, mode, _ in self.actions], ["matrix"]*4)
+        self.assertTrue(any(r["device"] == "NCCL" and r["tray"] == "T03" and r["status"] == "SKIP"
+                            for r in self.result))
 
     def test_explicit_subset_retains_all_rack_interlocks(self):
         self.scoped = True
