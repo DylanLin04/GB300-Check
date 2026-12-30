@@ -2,6 +2,7 @@
 
 Counters are cumulative. A single reading cannot establish a change.
 """
+import ipaddress
 import json
 import re
 from collections import Counter
@@ -200,7 +201,50 @@ def _ethernet_fec(ctx, dev, port, iface, logs):
     return None, status
 
 
-def _port(ctx, dev, port, pci_models, serials, links, logs):
+def _ipv4(ctx):
+    """Use only unambiguous, usable addresses. Never probe a subnet for peers."""
+    rc, raw = ctx.cmd("io_ipv4", ["ip", "-j", "-4", "addr", "show", "scope", "global"], seconds=3)
+    if rc:
+        return {}, getattr(ctx, "raw", {}).get("io_ipv4", {}).get("skip_note") or "无法查询 IPv4 地址"
+    try:
+        rows = json.loads(raw)
+    except (ValueError, RecursionError):
+        rows = None
+    if not isinstance(rows, list) or any(not isinstance(row, dict) for row in rows):
+        return {}, "无法解析 IPv4 地址"
+    all_ips = Counter()
+    by_name = {}
+    for row in rows:
+        name = row.get("ifname")
+        if not isinstance(name, str) or not isinstance(row.get("addr_info"), list):
+            continue
+        group = by_name.setdefault(name, [])
+        flags = row.get("flags")
+        for addr in row["addr_info"]:
+            if not isinstance(addr, dict) or addr.get("family") != "inet":
+                continue
+            local, prefix = addr.get("local"), addr.get("prefixlen")
+            if not isinstance(local, str) or type(prefix) is not int or not 0 <= prefix <= 32:
+                continue
+            try:
+                ip = ipaddress.IPv4Interface(f"{local}/{prefix}")
+            except ValueError:
+                continue
+            all_ips[ip.ip] += 1
+            if (not isinstance(flags, list) or "UP" not in flags or addr.get("scope") != "global"
+                    or any(addr.get(k) for k in ("tentative", "deprecated", "dadfailed", "peer"))
+                    or addr.get("valid_life_time") == 0 or prefix in (0, 32)
+                    or ip.ip.is_unspecified or ip.ip.is_loopback or ip.ip.is_link_local
+                    or ip.ip.is_multicast or ip.ip.is_reserved):
+                continue
+            if prefix < 31 and ip.ip in (ip.network.network_address, ip.network.broadcast_address):
+                continue
+            group.append(ip)
+    return {name: [str(group[0])] for name, group in by_name.items()
+            if len(group) == 1 and all_ips[group[0].ip] == 1}, ""
+
+
+def _port(ctx, dev, port, pci_models, serials, links, logs, addresses, address_error):
     base = "/sys/class/infiniband/" + dev
     path, name = f"{base}/ports/{port}", f"{dev}:{port}"
     pci, pci_id = _pci_identity(ctx, base + "/device")
@@ -211,7 +255,8 @@ def _port(ctx, dev, port, pci_models, serials, links, logs):
     if rule.get("role") != role:
         rule = {}  # An incorrect role must not turn a live link into a standby.
     standby = rule.get("standby", False)
-    expected = None if standby else rule.get("rate_gbps", {"cx8": 800, "bf3": 200}.get(role))
+    expected = rule.get("rate_gbps")
+    nominal = {"cx8": 800, "bf3": 200}.get(role)
     iface = links.get((dev, port), "")
     iface_pci = _pci_identity(ctx, "/sys/class/net/" + iface + "/device")[0] if iface else ""
     rate = re.match(r"^([0-9]+(?:\.[0-9]+)?)\s*Gb/sec\b", _get(ctx, path + "/rate"), re.I)
@@ -248,14 +293,34 @@ def _port(ctx, dev, port, pci_models, serials, links, logs):
     physical = meta["physical_state"]
     if standby:
         warnings.append("现场指定备用口，未验证链路通断和速率")
-    if state and not re.fullmatch(r"4:\s*ACTIVE", state, re.I):
-        if not standby or not re.fullmatch(r"1:\s*DOWN", state, re.I):
+    active = bool(re.fullmatch(r"4:\s*ACTIVE", state, re.I))
+    up = bool(re.fullmatch(r"5:\s*Link[_ ]?Up", physical, re.I))
+    if state and not active:
+        if (not rule or standby) and re.fullmatch(r"1:\s*DOWN", state, re.I):
+            if not standby:
+                unknown.append("端口 DOWN，未确认接线或链路通断")
+        else:
             failed.append("RDMA " + state)
-    if physical and not re.fullmatch(r"5:\s*Link[_ ]?Up", physical, re.I):
-        if not standby or not re.fullmatch(r"1:\s*Sleep|2:\s*Polling|3:\s*Disabled", physical, re.I):
+    if physical and not up:
+        if (not rule or standby) and re.fullmatch(r"1:\s*Sleep|2:\s*Polling|3:\s*Disabled", physical, re.I):
+            if not standby:
+                unknown.append("物理链路未就绪 " + physical)
+        else:
             failed.append("物理链路 " + physical)
+    meta["ipv4_cidrs"] = []
+    if active and up and not standby and pci and iface_pci == pci and iface:
+        meta["ipv4_cidrs"] = addresses.get(iface, [])
+        if not meta["ipv4_cidrs"]:
+            meta["ipv4_note"] = address_error or "接口没有唯一可用的 IPv4 地址"
+        if not address_error:
+            logs.append("io_ipv4")
     if expected and rate and meta["rate_gbps"] != expected:
         failed.append(f"协商速率应为 {expected} Gb/s")
+    elif not rule and nominal and rate and meta["rate_gbps"] != nominal:
+        if not 0 < meta["rate_gbps"] < nominal:
+            unknown.append("端口报告速率超出规格")
+        else:
+            warnings.append(f"低于标称 {nominal} Gb/s，请核对接线和协商速率")
     if not standby:
         for key in ("link_downed", "port_rcv_errors", "port_xmit_discards"):
             if counts[key] is None:
@@ -290,7 +355,12 @@ def _network(ctx):
         for line in raw.splitlines():
             match = re.match(r"^link\s+(mlx5_\d+)/(\d+)\s+.*?\bnetdev\s+([a-zA-Z0-9_][a-zA-Z0-9_.-]*)(?:\s|$)", line)
             if match:
-                links[match[1], match[2]] = match[3]
+                pair = (match[1], match[2])
+                links[pair] = match[3] if pair not in links else ""
+    addresses, address_error = _ipv4(ctx)
+    for iface, count in Counter(links.values()).items():
+        if count > 1:
+            addresses.pop(iface, None)
     rc, raw = ctx.cmd("io_devlink", ["devlink", "dev", "info"], seconds=4)
     serials = {}
     if not rc:
@@ -312,7 +382,8 @@ def _network(ctx):
         if not indices:
             unknown.append(dev + " 端口清单")
         for port in sorted(indices):
-            ports.append(_port(ctx, dev, port, pci_models, serials, links, logs + [key]))
+            ports.append(_port(ctx, dev, port, pci_models, serials, links, logs + [key],
+                               addresses, address_error))
     roles = Counter(p["role"] for p in ports)
     present = {p["pci"] for p in ports}
     for addr, model in pci_models.items():
@@ -335,7 +406,8 @@ def _network(ctx):
             failed.append("要求四个独立 CX-8 设备和两个 BF3 端口")
         else:
             unknown.append("网卡与端口覆盖")
-    required_bindings = [p for p in ports if not p["standby"] and p["link_layer"].lower() != "infiniband"]
+    required_bindings = [p for p in ports if not p["standby"] and p["link_layer"].lower() != "infiniband"
+                         and not re.fullmatch(r"1:\s*DOWN", p["state"], re.I)]
     if roles[""] or any(not p["interface"] for p in required_bindings):
         unknown.append("网卡类型及在用以太网口绑定")
     by_port = {p["rdma_port"]: p for p in ports}
