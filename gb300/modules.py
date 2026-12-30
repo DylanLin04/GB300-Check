@@ -278,13 +278,14 @@ def _ping(interface, peer, deadline):
         return "INCOMPLETE", "源地址不属于目标接口或对端为本机"
     route = _ip_json(["route", "get", str(dst), "from", str(src)], deadline)
     if (len(route) != 1 or route[0].get("dev") != interface
-            or route[0].get("type", "unicast") != "unicast"):
+            or route[0].get("type", "unicast") != "unicast"
+            or (peer.get("automatic") and any(k in route[0] for k in ("gateway", "via", "multipath")))):
         return "INCOMPLETE", "路由未指向目标接口或非单播"
     proc = _network_command(["ping", "-n", "-I", interface, "-I", str(src), "-c", "1",
                              "-W", "1", "-w", "1", str(dst)], deadline)
     if proc.returncode == 0:
-        return "PASS", "单次 ICMP 应答，仅证明 IP 可达"
-    return ("FAIL", "单次 ICMP 无应答") if proc.returncode == 1 else ("ERROR", f"ping 执行异常，退出码 {proc.returncode}")
+        return "PASS", f"{src} → {dst} 单次 ICMP 应答，仅证明 IP 可达"
+    return ("FAIL", f"{src} → {dst} 单次 ICMP 无应答") if proc.returncode == 1 else ("ERROR", f"ping 执行异常，退出码 {proc.returncode}")
 
 
 def _check(item, deadline, func, *args):
@@ -337,9 +338,9 @@ def _network(facts, peers, deadline):
             note = "现场指定备用口，不发包" if record.get("standby") else "原生 InfiniBand 无 IP 接口，不发包"
             yield _row(item, "SKIP", note, "unsupported")
         elif name not in peers:
-            yield _row(item, "SKIP", "未配置或未确认本次可用的对端")
+            yield _row(item, "SKIP", "未识别出可用对端，未发包")
         elif not isinstance(peers[name], dict) or peers[name].get("role") != record.get("role"):
-            yield _row(item, "FAIL", "网口的 CX-8 或 BF3 角色与配置不符，未发包")
+            yield _row(item, "FAIL", "网口的 CX-8 或 BF3 角色与对端不符，未发包")
         elif missing_tool:
             yield _row(item, "SKIP", *missing_tool)
         else:
