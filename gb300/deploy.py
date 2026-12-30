@@ -239,7 +239,7 @@ def check_tools(hosts):
     print(f"Ubuntu 24.04 ARM64 和 64 KiB 页符合要求 {platform}/{n}，找到 CUDA 和 NCCL 运行库 {libraries}/{n}")
     if min(complete, platform, libraries) < n:
         _preparation(results)
-        print("已获准时，可继续只读清点可访问的托盘。具体缺项和原因见采集报告。")
+        print("可用 --start 继续检查。未执行的项目和原因见补测清单。")
     return 0 if ready == n and all("arch" not in p or not _platform_gap(p) for p, _ in results) else 1
 
 
