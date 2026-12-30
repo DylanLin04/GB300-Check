@@ -7,6 +7,11 @@ from gb300 import modules as fn
 
 
 class Functional(unittest.TestCase):
+    def setUp(self):
+        self.disks = [{"device": f"/dev/nvme{i}n1"} for i in range(3)]
+        self.ports = [{"interface": f"p{i}"} for i in range(6)]
+        self.peers = {p["interface"]: {"src": "192.0.2.1", "dst": "192.0.2.2"} for p in self.ports}
+
     def test_disk_path_and_permission(self):
         with patch.object(fn, "_bounded", return_value=Mock(returncode=5)) as action:
             for invalid in ("sda", "nvme0n1p1", "../nvme0n1", "/dev/nvme0n1;id", "nvme0n1\n"):
@@ -19,6 +24,62 @@ class Functional(unittest.TestCase):
             self.assertIn("os.O_NOFOLLOW", cmd[-2])
             self.assertEqual(cmd[-2].count("os.preadv("), 1)
             self.assertNotIn("os.write", cmd[-2])
+
+    def test_each_disk_missing_access_is_local_but_io_and_identity_stop(self):
+        for code, reason in ((5, "permission"), (6, "unsupported"), (3, None), (4, None)):
+            with self.subTest(code=code), patch.object(fn, "_bounded") as action:
+                action.side_effect = [Mock(returncode=rc) for rc in (code, 0, 0)]
+                rows = fn.run({"disks": self.disks}, {}, ["07_storage"])
+                self.assertEqual(action.call_count, 3 if reason else 1)
+                if reason:
+                    self.assertEqual([r["status"] for r in rows], ["SKIP", "PASS", "PASS"])
+                    self.assertEqual(rows[0]["skip_reason"], reason)
+                else:
+                    self.assertEqual(rows[0]["status"], "FAIL" if code == 4 else "INCOMPLETE")
+
+    def test_inventory_skips_only_affected_devices(self):
+        self.disks[1].update(skip_reason="permission", skip_note="权限不足，无法获取 SMART")
+        self.ports[3].update(skip_reason="unsupported", skip_note="不支持 ethtool")
+        facts = {"disks": self.disks, "ports": self.ports}
+        with patch.object(fn, "_read_disk", return_value=("PASS", "ok")) as read, \
+                patch.object(fn, "_ping", return_value=("PASS", "ok")) as ping:
+            rows = fn.run(facts, self.peers, ["07_storage", "08_network"])
+            self.assertEqual([c.args[0] for c in read.call_args_list], ["nvme0n1", "nvme2n1"])
+            self.assertEqual([c.args[0] for c in ping.call_args_list], ["p0", "p1", "p2", "p4", "p5"])
+            self.assertEqual([r["item"] for r in rows if r["status"] == "SKIP"], ["nvme/nvme1n1", "icmp/p3"])
+            self.disks[0].update(skip_reason="identity", skip_note="身份不明")
+            self.assertEqual(fn.run(facts, {}, ["07_storage"])[0]["status"], "INCOMPLETE")
+            self.assertEqual(read.call_count, 2)
+
+    def test_missing_network_command_is_not_retried(self):
+        for failure, reason in ((FileNotFoundError, "missing_tool"), (PermissionError, "permission")):
+            with self.subTest(failure=failure), patch.object(fn, "_bounded", side_effect=failure) as action:
+                rows = fn.run({"ports": self.ports}, self.peers, ["08_network"])
+                self.assertEqual(len(rows), 6)
+                self.assertTrue(all(r["status"] == "SKIP" and r["skip_reason"] == reason for r in rows))
+                action.assert_called_once()
+
+    def test_missing_ping_permission_does_not_hide_no_reply(self):
+        interfaces = [{"ifname": "p0", "addr_info": [{"local": "192.0.2.1"}]}]
+        for rc, error, expected in ((2, b"ping: socket: Operation not permitted", "SKIP"),
+                                    (2, b"other", "ERROR"), (1, b"", "FAIL")):
+            with self.subTest(rc=rc, error=error), \
+                    patch.object(fn, "_ip_json", side_effect=[interfaces, [{"dev": "p0"}]]), \
+                    patch.object(fn, "_bounded", return_value=Mock(returncode=rc, stderr=error)) as action:
+                rows = fn.run({"ports": self.ports}, self.peers, ["08_network"])
+                self.assertEqual([r["status"] for r in rows], [expected] * (6 if expected == "SKIP" else 1))
+                action.assert_called_once()
+
+    def test_netlink_denied_is_distinct_from_invalid_role(self):
+        with patch.object(fn, "_bounded", return_value=Mock(
+                returncode=1, stderr=b"Cannot open netlink socket: Operation not permitted\n")) as action:
+            rows = fn.run({"ports": self.ports}, self.peers, ["08_network"])
+            self.assertEqual([r.get("skip_reason") for r in rows], ["permission"] * 6)
+            action.assert_called_once()
+            self.ports[1]["role"] = "bf3"
+            self.peers["p1"]["role"] = "cx8"
+            self.assertEqual(fn.run({"ports": self.ports}, self.peers, ["08_network"])[0]["status"], "FAIL")
+            action.assert_called_once()
 
     def test_network_rejects_local_and_wrong_route(self):
         peers = {"src": "192.0.2.1", "dst": "192.0.2.2"}
@@ -67,3 +128,34 @@ class Functional(unittest.TestCase):
             bind.assert_called_with(0, {0, 1})
             page.assert_called_once_with(0)
             self.assertEqual(result[1]["status"], "INCOMPLETE")
+
+    def test_unreadable_numa_map_skips_page_checks_and_restores_affinity(self):
+        denied = PermissionError(13, "Permission denied", "/proc/self/numa_maps")
+        with patch.object(fn.os, "sched_getaffinity", create=True, return_value={0, 1}), \
+                patch.object(fn.os, "sched_setaffinity", create=True) as bind, patch.object(fn, "Path") as path, \
+                patch.object(fn.ctypes, "CDLL") as lib, patch.object(fn, "_one_page", side_effect=denied), \
+                patch.object(fn, "_read_disk", return_value=("PASS", "ok")) as read:
+            nodes = [Mock(), Mock()]
+            nodes[0].name, nodes[1].name = "node0", "node1"
+            path.return_value.glob.side_effect = [[node] for node in nodes]
+            lib.return_value.sched_getcpu.side_effect = [0, 1]
+            rows = fn.run({"disks": self.disks}, {}, ["06_memory", "07_storage"])
+            self.assertEqual([r.get("skip_reason") for r in rows[:2]], ["permission"] * 2)
+            bind.assert_called_with(0, {0, 1})
+            self.assertEqual(read.call_count, 3)
+
+    def test_affinity_permission_denial_and_restore_failure_differ(self):
+        with patch.object(fn.os, "sched_getaffinity", create=True, side_effect=PermissionError), \
+                patch.object(fn, "_read_disk", return_value=("PASS", "ok")) as read:
+            rows = fn.run({"disks": self.disks}, {}, ["05_cpu", "06_memory", "07_storage"])
+            self.assertEqual([r.get("skip_reason") for r in rows[:2]], ["permission"] * 2)
+            self.assertEqual(read.call_count, 3)
+        with patch.object(fn.os, "sched_getaffinity", create=True, return_value={0}), \
+                patch.object(fn.os, "sched_setaffinity", create=True, side_effect=[None, PermissionError]), \
+                patch.object(fn, "Path") as path, patch.object(fn.ctypes, "CDLL") as lib, \
+                patch.object(fn, "_read_disk") as read:
+            path.return_value.__truediv__.return_value.read_text.return_value = "0"
+            lib.return_value.sched_getcpu.return_value = 0
+            rows = fn.run({"disks": self.disks}, {}, ["05_cpu", "07_storage"])
+            self.assertEqual(rows[0]["status"], "INCOMPLETE")
+            read.assert_not_called()
