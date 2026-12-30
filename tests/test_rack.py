@@ -11,7 +11,7 @@ from types import SimpleNamespace
 from unittest.mock import patch
 from uuid import UUID
 
-from gb300 import acceptance as app
+from gb300 import acceptance as app, pair_transport
 from gb300 import power as gate, session
 from gb300.worker import Context
 from tests import test_management
@@ -108,6 +108,8 @@ class RackRun(unittest.TestCase):
         for j in range(6):
             add("network", f"mlx5_{j}:1", interface=f"net{j}", role="cx8" if j < 4 else "bf3",
                 serial=f"cx{i}-{j}" if j < 4 else f"bf3{i+1}", firmware="1.0",
+                state="4: ACTIVE", physical_state="5: LinkUp", link_layer="Ethernet",
+                pci=f"0000:2{j}:00.0", interface_pci=f"0000:2{j}:00.0",
                 ipv4_cidrs=[f"10.10.{j}.{i+1}/24"])
         if self.fault == "duplicate_ip" and i == 2:
             ctx.rows[-6]["details"]["ipv4_cidrs"] = ["10.10.0.2/24"]
@@ -194,7 +196,15 @@ class RackRun(unittest.TestCase):
             return "SKIP", "缺少 libnccl.so.2，不支持此项", dict(unavailable="nccl", skip_reason="missing_tool")
         return "PASS", "模拟结果", {}
 
+    def pair(self, hosts, plans):
+        self.transfers.append(plans)
+        self.assertNotEqual(*hosts)
+        self.assertEqual([p["role"] for p in plans], [0, 1])
+        self.assertEqual(plans[0]["token"], plans[1]["token"])
+        return dict(status="PASS", note="模拟两端完成 4096 字节验证", endpoints=[{}, {}])
+
     def invoke(self, active=True, blocked=False):
+        self.transfers = []
         self.reads, self.active, self.actions = [], [], []
         self.options, self.plans = {}, {}
         (self.root / "hosts").write_text("\n".join(self.hosts))
@@ -245,6 +255,7 @@ class RackRun(unittest.TestCase):
         with patch.object(app.sys, "platform", "linux"), patch.object(app.deploy, "fetch", self.fetch), \
              patch.object(Context, "read", read), patch.object(Context, "cmd", command), \
              patch.object(gate, "tiny_once", self.gpu), patch("subprocess.Popen", side_effect=AssertionError("设备操作")), \
+             patch.object(pair_transport, "transfer", self.pair), \
              redirect_stdout(io.StringIO()) as output:
             rc = app.collect(args)
         self.stdout = output.getvalue()
@@ -277,6 +288,11 @@ class RackRun(unittest.TestCase):
                          {k: "SKIP" for k in ("nvlink", "psu", "oob", "bf3", "rack_w")})
         self.assertIn("矩阵校验 72/72", self.stdout)
         self.assertIn("NCCL 18/18", self.stdout)
+        self.assertIn("36/36 对", self.stdout)
+        self.assertIn("54/54 对", self.stdout)
+        self.assertEqual(len(self.transfers), 90)
+        self.assertEqual(len({p[0]["token"] for p in self.transfers}), 90)
+        self.assertEqual(len({(x["tray"], x["device"]) for pair in self.transfers for x in pair}), 180)
         self.assertFalse(any(r["section"] == "baseline" for r in self.result))
         self.assertEqual(session.replay(self.folder, True), "INCOMPLETE")
         self.assertTrue(session.delivery_path(self.folder).exists())
