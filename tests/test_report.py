@@ -47,6 +47,19 @@ class TestReport(unittest.TestCase):
         with (self.path / self.names[5]).open(encoding="utf-8-sig", newline="") as fp:
             return list(csv.DictReader(fp))
 
+    def test_denied_read_is_visible_in_summary_and_retest(self):
+        doc = session()
+        doc["rows"].append(dict(row("T12", "disk", "nvme1", "UNKNOWN", skip_reason="permission"),
+                                summary="sudo 未获准执行 nvme", evidence=["io_smart_nvme1"]))
+        status, text = self.run_report(doc)
+        self.assertEqual(status, "INCOMPLETE")
+        self.assertIn("权限待处理 1 条（T12）", text)
+        entry, = self.checklist()
+        self.assertEqual(entry["状态"], "UNKNOWN")
+        self.assertEqual(entry["证据键"], "io_smart_nvme1")
+        self.assertIn("权限不足", entry["原因"])
+        self.assertIn("--deploy", entry["建议处理"])
+
     def test_retest_rows_distinguish_skip_error_and_failure(self):
         doc = session()
         for r in doc["rows"]:
