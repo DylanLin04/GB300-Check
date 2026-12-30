@@ -328,6 +328,14 @@
     "sha256": "3209171ab2f528843351af0cb51fced4eab5b5f3456f3f2b025c40bec70bf7a0"
   },
   {
+    "name": "libpython3.12t64",
+    "version": "3.12.3-1ubuntu0.19",
+    "arch": "arm64",
+    "path": "ubuntu/pool/main/p/python3.12/libpython3.12t64_3.12.3-1ubuntu0.19_arm64.deb",
+    "size": 2283230,
+    "sha256": "90329d6299953abccba6fb05f1c5efbbec4c15d2e109209dcf614ee1aa84dfc2"
+  },
+  {
     "name": "libreadline8t64",
     "version": "8.2-4build1",
     "arch": "arm64",
@@ -478,6 +486,14 @@
     "path": "ubuntu/pool/main/p/pciutils/pciutils_3.10.0-2build1_arm64.deb",
     "size": 67766,
     "sha256": "490e32f5ede40b27014f6809d2cfe8d6b3da5ce3aeca1a1e4568add24b6c03d6"
+  },
+  {
+    "name": "python3-pyverbs",
+    "version": "50.0-2ubuntu0.2",
+    "arch": "arm64",
+    "path": "ubuntu/pool/universe/r/rdma-core/python3-pyverbs_50.0-2ubuntu0.2_arm64.deb",
+    "size": 1532020,
+    "sha256": "7df7f0a1afd122e6eec9de54b16f42a1bbd8e1774a4b7c602e391b592212081d"
   },
   {
     "name": "readline-common",
