@@ -252,7 +252,8 @@ class RackRun(unittest.TestCase):
             temp = 71 if self.fault == "trip" and ctx.tray == "T03" and key == "gate_GPU1" else 42
             return 0, "\n".join(f"{j},{uid},{temp},0" for j, uid in enumerate(cards(int(ctx.tray[1:])-1)))
 
-        with patch.object(app.sys, "platform", "linux"), patch.object(app.deploy, "fetch", self.fetch), \
+        with patch.object(app.deploy, "authorize", return_value=({}, True)), \
+             patch.object(app.sys, "platform", "linux"), patch.object(app.deploy, "fetch", self.fetch), \
              patch.object(Context, "read", read), patch.object(Context, "cmd", command), \
              patch.object(gate, "tiny_once", self.gpu), patch("subprocess.Popen", side_effect=AssertionError("设备操作")), \
              patch.object(pair_transport, "transfer", self.pair), \
