@@ -47,7 +47,7 @@ def _ecc(card, scope):
         return sum(v or 0 for v in counts)
 
 
-def _card(row, card, root):
+def _card(row, card, root, unsupported=()):
     d = dict(row)
     for key in ("memory_mib", "temperature_c", "power_w"):
         d[key] = _number(d[key])
@@ -119,6 +119,16 @@ def _card(row, card, root):
         warnings.append("PCIe 协商宽度低于最大值")
     status = "FAIL" if errors else "UNKNOWN" if missing else "WARN" if warnings else "PASS"
     notes = errors + warnings + (["缺少 " + ", ".join(missing)] if missing else [])
+    unavailable = list(unsupported)
+    if card is not None and d["hbm_temperature_c"] is None and any(
+            (card.findtext("temperature/" + name) or "").strip(" []").lower() == "not supported"
+            for name in ("memory_temp", "memory_temperature")):
+        unavailable.append("hbm_temperature_c")
+    if unavailable:
+        d["unsupported_fields"] = unavailable
+        notes.append("设备不支持读取 " + "、".join(unavailable))
+        if status == "UNKNOWN" and set(missing) == set(unavailable):
+            status, d["skip_reason"] = "SKIP", "unsupported"
     return status, "，".join(notes) or "型号、显存、温度和 ECC 快照符合检查条件", d
 
 
@@ -157,8 +167,8 @@ def _inventory(ctx):
         for item in root.findall("./gpu"):
             cards[_get(item, "uuid")].append(item)
     lines = [r for r in csv.reader(raw.splitlines(), skipinitialspace=True) if r] if not rc else []
-    rows = [dict(zip(FIELDS, map(_text, r))) for r in lines
-            if len(r) == len(FIELDS) and re.fullmatch(r"\d{1,3}", r[0])]
+    valid_lines = [r for r in lines if len(r) == len(FIELDS) and re.fullmatch(r"\d{1,3}", r[0])]
+    rows = [dict(zip(FIELDS, map(_text, r))) for r in valid_lines]
     ids = Counter(int(r["index"]) for r in rows)
     uids = Counter(r["uuid"] for r in rows)
     if rc or len(lines) != len(rows) or not rows:
@@ -179,12 +189,13 @@ def _inventory(ctx):
         state, note = "PASS", "4 张 GPU 身份已核对"
     ctx.add("gpu", "GPU清单", state, note, {"count": len(rows), "indices": sorted(ids)}, evidence)
     domains = set()
-    for row in rows:
+    for row, raw_fields in zip(rows, valid_lines):
         uid, index = row["uuid"], int(row["index"])
         device = f"GPU{index}"
         valid = uid and uids[uid] == ids[index] == len(cards[uid]) == 1
         card = cards[uid][0] if valid else None
-        ctx.add("gpu", device, *_card(row, card, root), evidence=evidence)
+        unsupported = [k for k, v in zip(FIELDS, raw_fields) if v.strip(" []").lower() == "not supported"]
+        ctx.add("gpu", device, *_card(row, card, root, unsupported), evidence=evidence)
         status, summary, details = _fabric(card)
         ctx.add("fabric", device, status, summary, details, evidence)
         if status == "PASS":
@@ -279,7 +290,7 @@ def _topology(ctx):
 
 def _imex(ctx):
     rc, text = ctx.cmd("gpu_imex", ["nvidia-imex-ctl", "-N"], seconds=5)
-    domains = re.findall(r"(?im)^\s*Domain State\s*:\s*(\S+)", text) if not rc else []
+    domains = re.findall(r"(?im)^\s*Domain State\s*:\s*(\S+)", text)
     nodes = [s for s in text.splitlines() if re.match(r"^\s*Node\s+#\d+\b", s, re.I)]
     missing, down = [], []
     for host in ctx.hosts:
@@ -289,10 +300,10 @@ def _imex(ctx):
             missing.append(host)
         elif not re.search(r"-\s*\*?READY\*?(?:\s|$)", rows[0], re.I):
             down.append(host)
-    if rc:
-        status, note = "UNKNOWN", "IMEX 查询失败"
-    elif any(s.upper() != "UP" for s in domains) or down:
+    if any(s.upper() != "UP" for s in domains) or down:
         status, note = "FAIL", "IMEX 域异常或节点未就绪"
+    elif rc:
+        status, note = "UNKNOWN", "IMEX 查询失败"
     elif len(domains) != 1 or missing or len(nodes) != len(ctx.hosts):
         status, note = "UNKNOWN", "IMEX 域或节点清单无法核对"
     else:
