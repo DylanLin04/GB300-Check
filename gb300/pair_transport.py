@@ -21,22 +21,29 @@ def _pack(obj):
     return (json.dumps(obj, allow_nan=False) + "\n").encode("ascii")
 
 
-def _payload(plan):
+def _payload(plan, secret=b""):
     root = deploy.ROOT
     gpu = plan["mode"] == "cuda_fabric"
     helper = "gpu_fabric_once" if gpu else "rdma_once"
     code = ["import types,signal", "signal.alarm(18)"]
     sources = {"probe": root.parent / "tools" / (helper + ".py"), "runner": root / "pair_worker.py"}
+    sources["worker"] = root / "worker.py"
     if gpu:
-        sources.update(worker=root / "worker.py", power=root / "power.py")
+        sources["power"] = root / "power.py"
     for name, path in sources.items():
         code += [f"{name}=types.ModuleType('{name}')",
                  f"exec(compile({path.read_text(encoding='utf-8')!r},'{path.name}','exec'),vars({name}))"]
     code += [f"plan=json.loads({json.dumps(plan, allow_nan=False)!r})", "guard=None"]
+    code += ["ctx=worker.Context(plan['tray'],'',[],allow_sudo=True)"]
+    # Keep the optional password separate from the Python source, plan and peer handshake.
+    if secret:
+        code += ["ctx.secret=sys.stdin.buffer.readline(1026).rstrip(b'\\n')"]
     if gpu:
-        code += ["ctx=worker.Context(plan['tray'],'',[])",
-                 "guard=lambda:power._guard_reason(ctx,plan['uuids'],'pair_gate')"]
-    return _pack("\n".join(code + ["runner.main(plan,probe,guard)"]))
+        code += ["guard=lambda:power._guard_reason(ctx,plan['uuids'],'pair_gate')"]
+    else:
+        code += ["probe.route_sudo=ctx.sudo if ctx.allow_sudo else None"]
+    frame = _pack("\n".join(code + ["runner.main(plan,probe,guard)"]))
+    return frame + (secret + b"\n" if secret else b"")
 
 
 def _io(procs, outgoing, deadline):
@@ -118,12 +125,14 @@ def _verdict(plans, results):
     return dict(status="PASS", note="单次传输 4,096 字节，接收端逐字节核对一致", endpoints=evidence)
 
 
-def transfer(hosts, plans):
+def transfer(hosts, plans, *, credentials=None):
     """No raw stdout/stderr is archived. In particular, never record Fabric handles."""
     deadline, procs = time.monotonic() + 28, []
     dispatched = False
     try:
-        frames = {i: _payload(plan) for i, plan in enumerate(plans)}
+        frames = {i: _payload(plan, (credentials or {}).get(hosts[i], b"")
+                              if plan["mode"] == "cuda_fabric" or plan["link_layer"] == "Ethernet" else b"")
+                  for i, plan in enumerate(plans)}
         for host in hosts:
             proc = subprocess.Popen(deploy.ssh_command(host, COMMAND), stdin=subprocess.PIPE,
                                     stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, bufsize=0)
