@@ -105,8 +105,8 @@ def _tray_summary(rows):
     gib = by_name.get(("memory", "RAM"), {}).get("memory_gib")
     cards = {d["uuid"] for (sec, _), d in by_name.items() if sec == "gpu" and d.get("uuid")}
     drives = {d["serial"] for (sec, _), d in by_name.items() if sec == "disk" and d.get("serial")}
-    ports = {d["interface"] for (sec, _), d in by_name.items()
-             if sec == "network" and d.get("role") in ("cx8", "bf3") and d.get("interface")}
+    ports = {dev for (sec, dev), d in by_name.items()
+             if sec == "network" and d.get("role") in ("cx8", "bf3") and re.fullmatch(r"mlx5_\d+:\d+", dev)}
     links = [d["active_links"] for (sec, _), d in by_name.items()
              if sec == "nvlink" and isinstance(d.get("active_links"), int)
              and any(x.get("rate_gbs") is not None for x in d.get("links", []))]
@@ -264,6 +264,9 @@ def write_report(path, doc):
              f"- **模块记录**　{executed}/{len(modules)} 个模块有必测项记录，逐项结果见第 2 节。",
              f"- **型号、序列号和版本**　[{names[2]}]({names[2]})",
              "", "本报告只说明本次取得的配置、状态和已验证的功能。不能据此判断性能或持续运行能力。", ""]
+    if doc.get("selected_trays"):
+        lines += ["**本次单次功能范围**　" + "、".join(_md(t) for t in doc["selected_trays"])
+                  + "。整柜数量仍按 18 台核对。", ""]
     skipped = skip_summary(rows)
     if skipped:
         lines += ["**跳过原因**　" + skipped, ""]
