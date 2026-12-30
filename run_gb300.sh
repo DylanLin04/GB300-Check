@@ -8,6 +8,7 @@ forward_usage() {
 用法  bash run_gb300.sh --via-t01 T01的SSH别名 操作
   --deploy
   --start
+  --rack-status
   --run 01,02
   --finish 测试编号
 --start 和 --run 后可加 --trays T01,T03 或 --trays T01-T17。
@@ -19,7 +20,7 @@ USAGE
 
 forward_to_t01() {
   local LC_ALL=C target=${1-} tray='T(0[1-9]|1[0-8])' prev='' item
-  local -a slots
+  local -a slots terminal=(-n -T)
   [[ "$target" =~ ^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,252}$ ]] || forward_usage
   shift
   # Do not forward login or privilege overrides from a previous session.
@@ -31,6 +32,9 @@ forward_to_t01() {
     --deploy)
       [[ $# == 1 || ( $# == 2 && "$2" == --powered-safe ) ]] || forward_usage
       command+=" $*" ;;
+    --rack-status)
+      [[ $# == 1 ]] || forward_usage
+      command+=' --rack-status' ;;
     --finish)
       [[ $# == 2 && "$2" =~ ^[0-9]{8}_[0-9]{6}(_[0-9]{6})?$ ]] || forward_usage
       command+=" --finish $2" ;;
@@ -64,7 +68,10 @@ forward_to_t01() {
     *) forward_usage ;;
   esac
   echo '由 T01 执行，配置、报告和结果包均在 T01。跳板机登录账号由 SSH 别名指定。' >&2
-  exec ssh -n -T -o BatchMode=yes -o StrictHostKeyChecking=yes -o UpdateHostKeys=no \
+  if [[ -t 0 && -t 1 && "$command" =~ --(start|rack-status|run) ]]; then
+    terminal=(-t)
+  fi
+  exec ssh "${terminal[@]}" -o BatchMode=yes -o StrictHostKeyChecking=yes -o UpdateHostKeys=no \
     -o ClearAllForwardings=yes -o ForwardAgent=no -o ForwardX11=no -o PermitLocalCommand=no \
     -o ControlPath=none -o ConnectTimeout=6 -o ServerAliveInterval=5 -o ServerAliveCountMax=2 \
     -- "$target" "$command"
@@ -85,12 +92,13 @@ NVIDIA GB300 NVL72 整柜检查
 
   联网电脑    1. 下载 ARM64 软件，制作整柜离线包
   现场 T01    2. 预检 18 台主机的环境和工具，不安装软件
-              3. 清点整柜，逐台做单次功能验证并生成报告
+              3. 清点整柜，读取独立设备，逐台和跨托盘验证并生成报告
               4. 输入本次测试编号，校验并打包结果
 
   其他操作    5. 查看模块和检查范围
               6. 用模拟数据检查程序
-              7. 核对托盘地址文件，不连接主机
+              7. 核对托盘和独立设备地址文件，不连接设备
+              8. 只补查独立设备和供电
               0. 退出
 
 选 2 或 3 会通过内网访问 18 台主机。补装软件另见详细手册。
@@ -107,8 +115,9 @@ MENU
     5) set -- --list ;;
     6) set -- --unit-test ;;
     7) set -- --deploy --check-only ;;
+    8) set -- --rack-status ;;
     0) exit 0 ;;
-    *) echo '请输入 0 到 7 中的一个数字。' >&2; exit 2 ;;
+    *) echo '请输入 0 到 8 中的一个数字。' >&2; exit 2 ;;
   esac
 fi
 case "$1" in
