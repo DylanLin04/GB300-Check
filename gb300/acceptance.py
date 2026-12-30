@@ -51,7 +51,7 @@ def parse(argv):
         formatter_class=argparse.RawTextHelpFormatter,
         description="""GB300 NVL72 整柜配置检查与单次功能验证
 
-现场只登录第一台计算托盘（T01）。主机检查直接在 Linux 裸机运行，无需容器镜像。
+现场只登录第一台计算托盘（T01）。
 完整清点请使用已获准的远端 root 权限。详见手册的“账号和内网”。
 也可在管理机执行 bash run_gb300.sh --via-t01 T01的SSH别名 操作，将检查交给 T01。
   bash run_gb300.sh --prepare                  联网电脑下载 ARM64 软件，制作离线包
