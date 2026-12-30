@@ -77,6 +77,48 @@ class TestReport(unittest.TestCase):
         self.assertIn("机柜管理面", md)
         self.assertNotIn("每托盘识别情况", md)
 
+    def test_skips_are_counted_before_merging_tray_findings(self):
+        doc = session()
+        for tray in ("T02", "T03"):
+            item = next(r for r in doc["rows"] if r["tray"] == tray and r["device"] == "NCCL")
+            item.update(status="SKIP", details={"skip_reason": "unsupported"},
+                        summary="当前驱动不支持此操作", evidence=["functional/nccl"])
+        doc["rows"].extend([
+            dict(row("T04", "host", "kernel", "SKIP", skip_reason="permission"),
+                 summary="无法读取内核日志", evidence=["kernel_faults"]),
+            row("T05", "software", "nvcc", "SKIP", skip_reason="missing_tool"),
+            row("T06", "function", "主动检查", "SKIP"),
+        ])
+        status, md = self.run_report(doc)
+        self.assertEqual(status, "INCOMPLETE")
+        plain = (self.path / self.names[1]).read_text(encoding="utf-8")
+        for text in (md, plain):
+            first = text.split("本次未确认的项目")[0]
+            self.assertIn("不支持 2 条，缺少工具 1 条，权限不足 1 条", first)
+            self.assertIn("其中 3 条为必测项", first)
+            self.assertIn("必要检查跳过 4 条", text)
+            self.assertIn("T02、T03 | 功能 | NCCL | 当前驱动不支持此操作 | raw/Txx.json · functional/nccl", text)
+            self.assertIn("权限不足（无法读取内核日志） | raw/T04.json · kernel_faults", text)
+            self.assertIn("T03 | 144/144 | 2/2 | 4/4 | SKIP | 3/3 | 6/6", text)
+        with (self.path / self.names[4]).open(encoding="utf-8-sig", newline="") as f:
+            record = next(r for r in csv.DictReader(f) if r["托盘"] == "T03" and r["部件"] == "NCCL")
+        self.assertEqual(record["状态"], "SKIP")
+        self.assertEqual(json.loads(record["详细数据 JSON"])["skip_reason"], "unsupported")
+        doc["rows"].append(row("T10", "gpu", "GPU0", "FAIL"))
+        self.assertEqual(self.run_report(doc)[0], "FAIL")
+
+    def test_legacy_and_optional_skip_reasons(self):
+        self.assertEqual(report.skip_summary([
+            row("T01", "host", "kernel", "SKIP"),
+            row("T02", "gpu", "GPU0", "UNKNOWN", skip_reason="permission"),
+            row("T03", "function", "主动检查", "SKIP", skip_reason="safety"),
+        ]), "")
+        doc = session()
+        doc["rows"].append(row("T03", "software", "ofed", "SKIP", skip_reason="missing_tool"))
+        status, md = self.run_report(doc)
+        self.assertEqual(status, "PASS")
+        self.assertIn("缺少工具 1 条。以上均为选装项，不影响总评。", md)
+
     def test_redfish_and_optional_software(self):
         doc = session()
         doc["rows"] += [
